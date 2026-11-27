@@ -133,3 +133,35 @@
 .shell #account-panel .error {padding:5px 8px;font-size:12px;}
 @media(max-width:700px){.shell .account .account-label{max-width:85px}.shell .account > #account-panel{width:260px}}
 .settings-modal{position:fixed;inset:0;margin:auto;width:min(760px,94vw);max-height:85dvh;overflow:auto;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:16px;padding:0;box-shadow:0 20px 70px #0005}.settings-modal::backdrop{background:#0007;backdrop-filter:blur(4px)}.settings-top{display:flex;align-items:center;gap:12px;padding:16px 22px;border-bottom:1px solid var(--line)}.settings-top h2{flex:1;margin:0}.settings-top button{font-size:26px;padding:0 8px;color:var(--muted)}.settings-layout{display:grid;grid-template-columns:180px minmax(0,1fr);min-height:320px}.settings-nav{background:var(--side);padding:14px;display:flex;flex-direction:column;gap:6px;border-right:1px solid var(--line)}.settings-nav button{display:flex;align-items:center;gap:10px;padding:12px;border-radius:8px;text-align:left}.settings-nav button:hover,.settings-nav button[aria-pressed=true]{background:var(--hover);color:var(--accent)}.settings-content{padding:20px 24px;min-width:0}.settings-content h2{margin:0 0 16px}.settings-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 0;border-bottom:1px solid var(--line)}.settings-row small,.settings-form small{display:block;color:var(--muted);overflow-wrap:anywhere}.settings-modal select,.settings-modal input{background:var(--side);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px;min-width:0;font:inherit}.settings-themes{display:flex;gap:4px}.settings-themes button{display:flex;align-items:center;gap:5px;padding:8px;border:1px solid var(--line);border-radius:8px}.settings-themes button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:var(--hover)}.settings-form{display:grid;gap:12px;padding:12px 0 20px;border-bottom:1px solid var(--line)}.settings-form label{display:grid;gap:6px}.settings-form button{justify-self:end;background:#7862a8;color:white;border-radius:8px;padding:9px 14px}.settings-form button:disabled{opacity:.5}.shell[data-font=small]{font-size:14px}.shell[data-font=normal]{font-size:16px}.shell[data-font=large]{font-size:18px}.shell[data-font=xlarge]{font-size:20px}.shell[data-font] :is(.nav,header,.plain,.filename small,.pdf-menu button,.account-action,.settings-modal){font-size:.9em}.shell[data-font] h1{font-size:2.5em}.shell[data-font] h2{font-size:1.2em}@media(max-width:600px){.settings-layout{grid-template-columns:1fr}.settings-nav{flex-direction:row;border-right:0;border-bottom:1px solid var(--line)}.settings-content{padding:14px}.settings-row{flex-wrap:wrap}}
+
+
+/* Password recovery link on the sign-in form */
+.shell.auth .authcard .forgot-link{justify-self:end;width:auto;margin-top:-8px;padding:2px 0;border:0;background:transparent;color:var(--accent);font-size:13px;font-weight:600;text-align:right;text-decoration:none}
+.shell.auth .authcard .forgot-link:hover{text-decoration:underline}
+.shell.auth .authcard .forgot-link:disabled{opacity:.55;cursor:wait}
+
+/* Dedicated password recovery page */
+.recovery-card .recovery-intro{margin:0;color:var(--muted);line-height:1.55;font-size:14px}
+.recovery-card .recovery-status{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--side);font-size:13px;line-height:1.55}
+.recovery-card .recovery-status.error{color:#c45b5b}
+.recovery-card .recovery-success-icon{display:grid;place-items:center;width:52px;height:52px;border-radius:16px;background:color-mix(in srgb,#16a34a 14%,var(--bg));color:#16a34a}
+.recovery-card .recovery-link{display:block;text-align:center;padding:11px 14px;border:1px solid var(--line);border-radius:9px;color:var(--text);text-decoration:none;font-weight:600}
+.recovery-card .recovery-link:hover{background:var(--side);border-color:var(--accent)}
+
+.recovery-card form{display:grid;gap:16px;margin:0}
+.recovery-card form label{display:grid;gap:6px;color:var(--text);font-size:14px}
+.recovery-card form input{width:100%;min-width:0;border:1px solid var(--line);border-radius:8px;padding:11px 12px;background:var(--bg);color:var(--text)}
+.recovery-card .authprimary{width:100%;border:0;text-align:center;text-decoration:none;font-weight:600}
+
+
+/* Recovery success action: keep strong contrast in both themes. */
+.recovery-card .authprimary.recovery-link {
+  background: #5f4b89;
+  color: #ffffff;
+  border: 1px solid #5f4b89;
+}
+.recovery-card .authprimary.recovery-link:hover {
+  background: #4d3c70;
+  color: #ffffff;
+  border-color: #4d3c70;
+}
