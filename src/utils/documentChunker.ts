@@ -1,0 +1,478 @@
+import type { DocumentChunk, ExtractedSegment, OutlineTopic } from './summaryTypes';
+
+export function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    });
+}
+
+const CODE_HINT_REGEX =
+  /\b(public|private|protected|class|interface|extends|implements|throws|throw|try|catch|finally|new|return|void|static|import|package|super|this)\b|[{};]|=>|@Override|Exception|Throwable/;
+
+export function looksLikeCode(text: string): boolean {
+  if (!text) return false;
+  const lines = text.split('\n');
+  let hits = 0;
+  for (const line of lines) {
+    if (CODE_HINT_REGEX.test(line)) hits++;
+  }
+  return hits >= 2 || /try\s*\{|catch\s*\(|public\s+class\b|throws\s+[A-Z]/.test(text);
+}
+
+export function extractStructuredSlideText(slideXml: string): string {
+  const paragraphs = slideXml.split(/<\/a:p>/i);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const runs = Array.from(para.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/gi)).map((m) =>
+      decodeXmlEntities(m[1]),
+    );
+    const rawJoined = runs.join('');
+    if (!rawJoined.trim()) continue;
+
+    // Preserve indentation & operator spacing for code-like lines; normalize prose lines cleanly
+    const isCodeLine = CODE_HINT_REGEX.test(rawJoined);
+    const line = isCodeLine
+      ? rawJoined.replace(/\t/g, '  ').replace(/\s+$/g, '')
+      : rawJoined.replace(/\s+/g, ' ').trim();
+
+    if (!line.trim()) continue;
+    const isBullet = !isCodeLine && /<a:buChar|<a:buAutoNum/i.test(para);
+    lines.push(isBullet ? `- ${line}` : line);
+  }
+
+  if (lines.length === 0) {
+    const fallback = decodeXmlEntities(slideXml.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    return fallback;
+  }
+
+  return lines.join('\n');
+}
+
+export function extractStructuredDocxText(docXml: string): string {
+  const paragraphs = docXml.split(/<\/w:p>/i);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const runs = Array.from(para.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/gi)).map((m) =>
+      decodeXmlEntities(m[1]),
+    );
+    const rawJoined = runs.join('');
+    if (!rawJoined.trim()) continue;
+    const line = CODE_HINT_REGEX.test(rawJoined)
+      ? rawJoined.replace(/\t/g, '  ').replace(/\s+$/g, '')
+      : rawJoined.replace(/\s+/g, ' ').trim();
+    if (line.trim()) lines.push(line);
+  }
+
+  if (lines.length === 0) {
+    return decodeXmlEntities(docXml.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  return lines.join('\n');
+}
+
+export function inferSegmentTitle(segment: ExtractedSegment): string {
+  if (segment.title && segment.title.trim()) return segment.title.trim();
+  const lines = segment.text
+    .split('\n')
+    .map((l) => l.replace(/^[-*•]\s+/, '').trim())
+    .filter(Boolean);
+  if (lines.length === 0) return segment.label;
+  return lines[0].slice(0, 90);
+}
+
+export function buildCompactDocumentIndex(
+  segments: ExtractedSegment[],
+  maxTotalChars = 16_000,
+): string {
+  if (segments.length === 0) return '';
+  const perLineMax = Math.max(48, Math.floor((maxTotalChars - segments.length) / segments.length));
+
+  const lines = segments.map((seg) => {
+    const title = inferSegmentTitle(seg).slice(0, Math.max(24, Math.floor(perLineMax * 0.55)));
+    const tags: string[] = [];
+    if (seg.hasCode || looksLikeCode(seg.text)) tags.push('codice');
+    if (seg.imageBase64) tags.push('immagine');
+    if (seg.hasLowText && !seg.imageBase64) tags.push('testo scarso');
+    const tagStr = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+
+    const prefix = `${seg.label}${tagStr} | ${title}`;
+    const remaining = perLineMax - prefix.length - 3;
+    if (remaining <= 12) {
+      return prefix.slice(0, perLineMax);
+    }
+
+    const compactBody = seg.text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(1, 4)
+      .join(' · ')
+      .replace(/\s+/g, ' ')
+      .slice(0, remaining);
+
+    return compactBody ? `${prefix} — ${compactBody}` : prefix;
+  });
+
+  return lines.join('\n').slice(0, maxTotalChars);
+}
+
+function formatSegmentBlock(segment: ExtractedSegment): string {
+  const textBody = segment.text.trim()
+    ? segment.text.trim()
+    : segment.imageBase64
+      ? '[Pagina con testo scarso o immagine/scansione allegata per lettura visiva]'
+      : '[Nessun testo estraibile in questa sezione]';
+  return `[${segment.label}]\n${textBody}`;
+}
+
+function normalizeTopicKey(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/\(.*?\)/g, '')
+    .replace(/\b(esempio|esempi|codice|continuazione|parte\s*\d+|cont\.?|approfondimento|esercizio)\b/gi, '')
+    .replace(/[^a-z0-9àèéìòù]+/gi, ' ')
+    .trim();
+}
+
+function shouldKeepAdjacentSegmentsTogether(prevSeg: ExtractedSegment, nextSeg: ExtractedSegment): boolean {
+  const prevText = prevSeg.text.trim();
+  const nextTitle = inferSegmentTitle(nextSeg).toLowerCase();
+
+  // Keep example / code / continuation slides attached to preceding definition slide
+  if (/^(esempio|esempi|codice|demo|continuazione|segue|esercizio|caso\s+pratico|nota\b)/i.test(nextTitle)) {
+    return true;
+  }
+  if (/\((cont\.?|segue|\d+\/\d+)\)/i.test(nextTitle)) {
+    return true;
+  }
+
+  // Avoid splitting mid Java block / unbalanced braces
+  const openBraces = (prevText.match(/\{/g) || []).length;
+  const closeBraces = (prevText.match(/\}/g) || []).length;
+  if (openBraces > closeBraces) {
+    return true;
+  }
+  if (/\btry\s*\{/i.test(prevText) && !/\b(catch|finally)\b/i.test(prevText) && /\b(catch|finally)\b/i.test(nextSeg.text)) {
+    return true;
+  }
+
+  // Same base heading (e.g. "Eccezioni Checked" -> "Eccezioni Checked (esempio)")
+  const prevKey = normalizeTopicKey(inferSegmentTitle(prevSeg));
+  const nextKey = normalizeTopicKey(inferSegmentTitle(nextSeg));
+  if (prevKey.length >= 5 && prevKey === nextKey) {
+    return true;
+  }
+
+  return false;
+}
+
+function buildBoundarySnippet(segment: ExtractedSegment | undefined, mode: 'prev' | 'next'): string | undefined {
+  if (!segment) return undefined;
+  const body = segment.text.trim();
+  if (!body) return undefined;
+  const snippet = mode === 'prev' ? body.slice(-340) : body.slice(0, 340);
+  return `[${segment.label} — contesto adiacente]: ${snippet}`;
+}
+
+export function buildContextChunks(
+  segments: ExtractedSegment[],
+  maxCharsPerChunk = 6500,
+  overlapSegments = 1,
+): DocumentChunk[] {
+  if (segments.length === 0) return [];
+
+  const chunks: DocumentChunk[] = [];
+  let cursor = 0;
+
+  while (cursor < segments.length) {
+    const start = chunks.length > 0 ? Math.max(0, cursor - overlapSegments) : 0;
+    const picked: ExtractedSegment[] = [];
+    let lengthAcc = 0;
+    let idx = start;
+
+    while (idx < segments.length) {
+      const seg = segments[idx];
+      const formatted = formatSegmentBlock(seg);
+      const mustStayTogether =
+        picked.length > 0 && shouldKeepAdjacentSegmentsTogether(picked[picked.length - 1], seg);
+      const effectiveCeiling = mustStayTogether ? Math.round(maxCharsPerChunk * 1.35) : maxCharsPerChunk;
+
+      if (picked.length > 0 && lengthAcc + formatted.length + 2 > effectiveCeiling && idx >= cursor + 1) {
+        break;
+      }
+      picked.push(seg);
+      lengthAcc += formatted.length + 2;
+      idx++;
+      if (picked.length >= 16 && !mustStayTogether) break;
+      if (picked.length >= 20) break;
+    }
+
+    const first = picked[0];
+    const last = picked[picked.length - 1];
+    const rangeLabel =
+      first.label === last.label ? first.label : `${first.label} – ${last.label}`;
+
+    chunks.push({
+      chunkIndex: chunks.length,
+      id: `chunk-${chunks.length + 1}-u${first.pageOrSlide}-${last.pageOrSlide}`,
+      rangeLabel,
+      slideNumbers: picked.map((s) => s.pageOrSlide),
+      text: picked.map(formatSegmentBlock).join('\n\n'),
+      prevContext: buildBoundarySnippet(segments[Math.max(0, first.index - 1) === first.index ? -1 : first.index - 1], 'prev'),
+      nextContext: buildBoundarySnippet(segments[last.index + 1], 'next'),
+      segments: picked,
+    });
+
+    if (idx >= segments.length) break;
+    cursor = Math.max(cursor + 1, idx);
+  }
+
+  return chunks;
+}
+
+export type SemanticChunkOptions = {
+  maxCharsPerBlock?: number;
+  maxSegmentsPerBlock?: number;
+};
+
+/**
+ * Groups document segments semantically by outline macro-topics (when available) and
+ * code/definition continuity, ensuring 100% slide/page coverage with zero overlaps in primary output
+ * and light read-only adjacent boundary context.
+ */
+export function buildSemanticMapChunks(
+  segments: ExtractedSegment[],
+  outlineTopics: OutlineTopic[] = [],
+  options: SemanticChunkOptions = {},
+): DocumentChunk[] {
+  if (segments.length === 0) return [];
+
+  const maxChars = options.maxCharsPerBlock ?? 6500;
+  const maxSegs = options.maxSegmentsPerBlock ?? 12;
+
+  // Map every segment to its best outline topic by slide/page reference (covering 100% of segments)
+  const topicAssignments = new Map<number, OutlineTopic>();
+  if (outlineTopics.length > 0) {
+    const parsedTopicRanges = outlineTopics.map((topic) => ({
+      topic,
+      nums: parseReferencedNumbers(topic.sourceRefs),
+    }));
+
+    for (const seg of segments) {
+      const matched = parsedTopicRanges.find((entry) => entry.nums.has(seg.pageOrSlide));
+      if (matched) {
+        topicAssignments.set(seg.index, matched.topic);
+      }
+    }
+
+    // Fill any unmapped segments smoothly using nearest assigned neighbor so nothing is orphaned
+    let lastAssigned: OutlineTopic | undefined;
+    for (const seg of segments) {
+      const existing = topicAssignments.get(seg.index);
+      if (existing) {
+        lastAssigned = existing;
+      } else if (lastAssigned) {
+        topicAssignments.set(seg.index, lastAssigned);
+      }
+    }
+    let nextAssigned: OutlineTopic | undefined;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const seg = segments[i];
+      const existing = topicAssignments.get(seg.index);
+      if (existing) {
+        nextAssigned = existing;
+      } else if (nextAssigned) {
+        topicAssignments.set(seg.index, nextAssigned);
+      }
+    }
+  }
+
+  const chunks: DocumentChunk[] = [];
+  let cursor = 0;
+
+  while (cursor < segments.length) {
+    const picked: ExtractedSegment[] = [segments[cursor]];
+    let lengthAcc = formatSegmentBlock(segments[cursor]).length;
+    const startTopic = topicAssignments.get(segments[cursor].index);
+    let idx = cursor + 1;
+
+    while (idx < segments.length) {
+      const prevSeg = picked[picked.length - 1];
+      const candidate = segments[idx];
+      const candidateTopic = topicAssignments.get(candidate.index);
+      const formattedLen = formatSegmentBlock(candidate).length + 2;
+
+      const keepTogether = shouldKeepAdjacentSegmentsTogether(prevSeg, candidate);
+      const topicChanged =
+        startTopic && candidateTopic && startTopic.id !== candidateTopic.id;
+
+      if (topicChanged && !keepTogether && lengthAcc >= 1400) {
+        break;
+      }
+
+      const ceiling = keepTogether ? Math.round(maxChars * 1.35) : maxChars;
+      if (lengthAcc + formattedLen > ceiling) {
+        break;
+      }
+      if (picked.length >= maxSegs && !keepTogether) {
+        break;
+      }
+      if (picked.length >= maxSegs + 5) {
+        break;
+      }
+
+      picked.push(candidate);
+      lengthAcc += formattedLen;
+      idx++;
+    }
+
+    const first = picked[0];
+    const last = picked[picked.length - 1];
+    const rangeLabel =
+      first.label === last.label ? first.label : `${first.label} – ${last.label}`;
+    const assignedTopic = startTopic ?? topicAssignments.get(first.index);
+    const chunkNumber = chunks.length + 1;
+
+    chunks.push({
+      chunkIndex: chunks.length,
+      id: `block-${chunkNumber}-u${first.pageOrSlide}-${last.pageOrSlide}`,
+      rangeLabel,
+      topicId: assignedTopic?.id,
+      topicTitle: assignedTopic?.title || inferSegmentTitle(first),
+      slideNumbers: picked.map((s) => s.pageOrSlide),
+      text: picked.map(formatSegmentBlock).join('\n\n'),
+      prevContext: buildBoundarySnippet(first.index > 0 ? segments[first.index - 1] : undefined, 'prev'),
+      nextContext: buildBoundarySnippet(last.index + 1 < segments.length ? segments[last.index + 1] : undefined, 'next'),
+      segments: picked,
+    });
+
+    cursor = idx;
+  }
+
+  return chunks;
+}
+
+/**
+ * Splits an oversized or failing chunk into two smaller sub-blocks while preserving context.
+ */
+export function splitChunkIntoSmallerBlocks(chunk: DocumentChunk): DocumentChunk[] {
+  if (chunk.segments.length >= 2) {
+    const mid = Math.ceil(chunk.segments.length / 2);
+    const halves = [chunk.segments.slice(0, mid), chunk.segments.slice(mid)].filter(
+      (arr) => arr.length > 0,
+    );
+    return halves.map((segs, partIdx) => {
+      const first = segs[0];
+      const last = segs[segs.length - 1];
+      return {
+        chunkIndex: chunk.chunkIndex,
+        id: `${chunk.id}-sub${partIdx + 1}`,
+        rangeLabel: first.label === last.label ? first.label : `${first.label} – ${last.label}`,
+        topicId: chunk.topicId,
+        topicTitle: `${chunk.topicTitle || first.label} (Parte ${partIdx + 1}/${halves.length})`,
+        slideNumbers: segs.map((s) => s.pageOrSlide),
+        text: segs.map(formatSegmentBlock).join('\n\n'),
+        prevContext: partIdx === 0 ? chunk.prevContext : buildBoundarySnippet(halves[0][halves[0].length - 1], 'prev'),
+        nextContext: partIdx === 1 ? chunk.nextContext : buildBoundarySnippet(halves[1][0], 'next'),
+        segments: segs,
+      };
+    });
+  }
+
+  // Single massive segment: split text safely on paragraph/line boundaries
+  const text = chunk.text;
+  if (text.length <= 2400) return [chunk];
+  const mid = Math.floor(text.length / 2);
+  let splitAt = text.lastIndexOf('\n', mid + 300);
+  if (splitAt < mid - 600) splitAt = mid;
+  const partA = text.slice(0, splitAt).trim();
+  const partB = text.slice(splitAt).trim();
+  if (!partA || !partB) return [chunk];
+
+  return [
+    {
+      ...chunk,
+      id: `${chunk.id}-sub1`,
+      topicTitle: `${chunk.topicTitle || chunk.rangeLabel} (Parte 1/2)`,
+      text: partA,
+      nextContext: partB.slice(0, 260),
+    },
+    {
+      ...chunk,
+      id: `${chunk.id}-sub2`,
+      topicTitle: `${chunk.topicTitle || chunk.rangeLabel} (Parte 2/2)`,
+      text: partB,
+      prevContext: partA.slice(-260),
+    },
+  ];
+}
+
+export function parseReferencedNumbers(sourceRefs: string[]): Set<number> {
+  const nums = new Set<number>();
+  for (const ref of sourceRefs) {
+    const rangeMatches = ref.matchAll(/(\d+)\s*[-–—]\s*(\d+)/g);
+    for (const m of rangeMatches) {
+      const a = Number.parseInt(m[1], 10);
+      const b = Number.parseInt(m[2], 10);
+      if (Number.isFinite(a) && Number.isFinite(b) && b >= a && b - a <= 40) {
+        for (let n = a; n <= b; n++) nums.add(n);
+      }
+    }
+    const singleMatches = ref.matchAll(/\d+/g);
+    for (const m of singleMatches) {
+      const n = Number.parseInt(m[0], 10);
+      if (Number.isFinite(n)) nums.add(n);
+    }
+  }
+  return nums;
+}
+
+export function selectRelevantChunksForTopic(
+  chunks: DocumentChunk[],
+  sourceRefs: string[],
+  keywords: string[] = [],
+  maxChunks = 3,
+): DocumentChunk[] {
+  if (chunks.length <= maxChunks) return chunks;
+
+  const targetNums = parseReferencedNumbers(sourceRefs);
+  const cleanKeywords = keywords
+    .map((k) => k.trim().toLowerCase())
+    .filter((k) => k.length >= 3);
+
+  const scored = chunks.map((chunk) => {
+    let score = 0;
+    for (const seg of chunk.segments) {
+      if (targetNums.has(seg.pageOrSlide)) score += 10;
+    }
+    const lowerText = chunk.text.toLowerCase();
+    for (const kw of cleanKeywords) {
+      if (lowerText.includes(kw)) score += 2;
+    }
+    return { chunk, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.chunk.chunkIndex - b.chunk.chunkIndex);
+  const top = scored.filter((s) => s.score > 0).slice(0, maxChunks).map((s) => s.chunk);
+  if (top.length > 0) {
+    return top.sort((a, b) => a.chunkIndex - b.chunkIndex);
+  }
+  return chunks.slice(0, maxChunks);
+}

@@ -1,0 +1,6 @@
+{
+  "name": "JarvisNotes",
+  "description": "Organizza slide e appunti universitari, visualizza PDF e studia con l'assistente IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
