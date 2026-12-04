@@ -45,7 +45,7 @@ function sanitizeJsonControlChars(input: string): string {
 }
 
 export function extractJsonObject(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
   const tryParse = (text: string): Record<string, unknown> | null => {
     try {

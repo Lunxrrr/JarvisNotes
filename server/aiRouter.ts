@@ -148,6 +148,7 @@ export function classifyProviderError(
   }
 
   if (
+    status === 402 ||
     msg.includes('quota') ||
     msg.includes('insufficient_quota') ||
     msg.includes('credit') ||
@@ -185,135 +186,148 @@ export function buildProviderChainFromEnv(
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
-  const targets: ProviderTarget[] = [];
+  const primaryTargets: ProviderTarget[] = [];
+  const backupTargets: ProviderTarget[] = [];
 
   for (const slot of order) {
     if (slot === 'gemini' && isValidKey(env.GEMINI_API_KEY)) {
+      const apiKey = env.GEMINI_API_KEY.trim();
       const hydrogenModel = (env.GEMINI_SUMMARY_MODEL || 'gemini-4-hydrogen').trim();
       const liteModel = (env.GEMINI_SUMMARY_FALLBACK_MODEL || 'gemini-3.1-flash-lite').trim();
       const fastModel = (env.GEMINI_FAST_MODEL || liteModel).trim();
       const capableModel = (env.GEMINI_CAPABLE_MODEL || hydrogenModel).trim();
+      const seenGemini = new Set<string>();
+
+      const pushGemini = (
+        list: ProviderTarget[],
+        id: string,
+        label: string,
+        model: string,
+        thinkingLevel?: ThinkingLevel,
+      ) => {
+        if (!model || seenGemini.has(model)) return;
+        seenGemini.add(model);
+        list.push({
+          id,
+          label,
+          kind: 'gemini',
+          apiKey,
+          model,
+          supportsVision: true,
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+        });
+      };
 
       if (taskRole === 'fast') {
-        targets.push({
-          id: 'gemini-lite',
-          label: 'Google Gemini Lite',
-          kind: 'gemini',
-          apiKey: env.GEMINI_API_KEY.trim(),
-          model: fastModel,
-          supportsVision: true,
-        });
-        if (hydrogenModel && hydrogenModel !== fastModel) {
-          targets.push({
-            id: 'gemini-primary',
-            label: 'Google Gemini',
-            kind: 'gemini',
-            apiKey: env.GEMINI_API_KEY.trim(),
-            model: hydrogenModel,
-            supportsVision: true,
-            thinkingLevel: ThinkingLevel.LOW,
-          });
-        }
+        pushGemini(primaryTargets, 'gemini-lite', 'Google Gemini Lite', fastModel);
+        pushGemini(primaryTargets, 'gemini-primary', 'Google Gemini', hydrogenModel, ThinkingLevel.LOW);
       } else if (taskRole === 'capable') {
-        targets.push({
-          id: 'gemini-capable',
-          label: 'Google Gemini',
-          kind: 'gemini',
-          apiKey: env.GEMINI_API_KEY.trim(),
-          model: capableModel,
-          supportsVision: true,
-          thinkingLevel: capableModel === 'gemini-4-hydrogen' ? ThinkingLevel.MEDIUM : undefined,
-        });
-        if (liteModel && liteModel !== capableModel) {
-          targets.push({
-            id: 'gemini-lite',
-            label: 'Google Gemini Lite',
-            kind: 'gemini',
-            apiKey: env.GEMINI_API_KEY.trim(),
-            model: liteModel,
-            supportsVision: true,
-          });
-        }
+        pushGemini(
+          primaryTargets,
+          'gemini-capable',
+          'Google Gemini',
+          capableModel,
+          capableModel === 'gemini-4-hydrogen' ? ThinkingLevel.MEDIUM : undefined,
+        );
+        pushGemini(primaryTargets, 'gemini-lite', 'Google Gemini Lite', liteModel);
       } else {
-        targets.push({
-          id: 'gemini-primary',
-          label: 'Google Gemini',
-          kind: 'gemini',
-          apiKey: env.GEMINI_API_KEY.trim(),
-          model: hydrogenModel,
-          supportsVision: true,
-          thinkingLevel: hydrogenModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : undefined,
-        });
-        if (liteModel && liteModel !== hydrogenModel) {
-          targets.push({
-            id: 'gemini-lite',
-            label: 'Google Gemini Lite',
-            kind: 'gemini',
-            apiKey: env.GEMINI_API_KEY.trim(),
-            model: liteModel,
-            supportsVision: true,
-          });
-        }
+        pushGemini(
+          primaryTargets,
+          'gemini-primary',
+          'Google Gemini',
+          hydrogenModel,
+          hydrogenModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : undefined,
+        );
+        pushGemini(primaryTargets, 'gemini-lite', 'Google Gemini Lite', liteModel);
       }
-      const seenGeminiModels = new Set(targets.filter((t) => t.kind === 'gemini').map((t) => t.model));
-      if (!seenGeminiModels.has('gemini-2.5-flash')) {
-        targets.push({
-          id: 'gemini-flash-std',
-          label: 'Google Gemini Flash',
-          kind: 'gemini',
-          apiKey: env.GEMINI_API_KEY.trim(),
-          model: 'gemini-2.5-flash',
-          supportsVision: true,
-        });
-      }
+
+      pushGemini(backupTargets, 'gemini-38-flash', 'Google Gemini 3.8 Flash', 'gemini-3.8-flash');
+      pushGemini(backupTargets, 'gemini-35-lite', 'Google Gemini 3.5 Lite', 'gemini-3.5-flash-lite');
+      pushGemini(backupTargets, 'gemini-flash-std', 'Google Gemini 2.5 Flash', 'gemini-2.5-flash');
       continue;
     }
 
     if (slot === 'groq' && isValidKey(env.GROQ_API_KEY)) {
-      const groqModel =
+      const groqKey = env.GROQ_API_KEY.trim();
+      const groqPrimary =
         taskRole === 'fast'
-          ? (env.GROQ_FAST_MODEL || env.GROQ_MODEL || 'llama-3.1-8b-instant').trim()
-          : (env.GROQ_MODEL || 'llama-3.3-70b-versatile').trim();
-      targets.push({
-        id: 'groq',
-        label: 'Groq',
-        kind: 'openai-compat',
-        apiKey: env.GROQ_API_KEY.trim(),
-        baseUrl: 'https://api.groq.com/openai/v1',
-        model: groqModel,
-        supportsVision: false,
-      });
+          ? (env.GROQ_FAST_MODEL || env.GROQ_MODEL || 'openai/gpt-oss-20b').trim()
+          : (env.GROQ_MODEL || 'openai/gpt-oss-120b').trim();
+      const seenGroq = new Set<string>();
+      const pushGroq = (list: ProviderTarget[], id: string, label: string, model: string) => {
+        if (!model || seenGroq.has(model)) return;
+        seenGroq.add(model);
+        list.push({
+          id,
+          label,
+          kind: 'openai-compat',
+          apiKey: groqKey,
+          baseUrl: 'https://api.groq.com/openai/v1',
+          model,
+          supportsVision: false,
+        });
+      };
+      pushGroq(primaryTargets, 'groq', 'Groq', groqPrimary);
+      pushGroq(backupTargets, 'groq-oss-20b', 'Groq OSS 20B', 'openai/gpt-oss-20b');
+      pushGroq(backupTargets, 'groq-oss-120b', 'Groq OSS 120B', 'openai/gpt-oss-120b');
+      pushGroq(backupTargets, 'groq-llama', 'Groq Llama', 'llama-3.3-70b-versatile');
       continue;
     }
 
     if (slot === 'openrouter' && isValidKey(env.OPENROUTER_API_KEY)) {
-      targets.push({
-        id: 'openrouter',
-        label: 'OpenRouter',
-        kind: 'openai-compat',
-        apiKey: env.OPENROUTER_API_KEY.trim(),
-        baseUrl: 'https://openrouter.ai/api/v1',
-        model: (env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
-        supportsVision: false,
-      });
+      const orKey = env.OPENROUTER_API_KEY.trim();
+      const orPrimary = (env.OPENROUTER_MODEL || 'openrouter/free').trim();
+      const seenOr = new Set<string>();
+      const pushOr = (list: ProviderTarget[], id: string, label: string, model: string) => {
+        if (!model || seenOr.has(model)) return;
+        seenOr.add(model);
+        list.push({
+          id,
+          label,
+          kind: 'openai-compat',
+          apiKey: orKey,
+          baseUrl: 'https://openrouter.ai/api/v1',
+          model,
+          supportsVision: false,
+        });
+      };
+      pushOr(primaryTargets, 'openrouter', 'OpenRouter', orPrimary);
+      pushOr(backupTargets, 'openrouter-free', 'OpenRouter Free', 'openrouter/free');
+      pushOr(backupTargets, 'openrouter-gemma', 'OpenRouter Gemma', 'google/gemma-4-31b-it:free');
+      pushOr(
+        backupTargets,
+        'openrouter-llama',
+        'OpenRouter Llama',
+        'meta-llama/llama-3.3-70b-instruct:free',
+      );
       continue;
     }
 
     if (slot === 'cerebras' && isValidKey(env.CEREBRAS_API_KEY)) {
-      targets.push({
-        id: 'cerebras',
-        label: 'Cerebras',
-        kind: 'openai-compat',
-        apiKey: env.CEREBRAS_API_KEY.trim(),
-        baseUrl: 'https://api.cerebras.ai/v1',
-        model: (env.CEREBRAS_MODEL || 'llama-3.3-70b').trim(),
-        supportsVision: false,
-      });
+      const cbKey = env.CEREBRAS_API_KEY.trim();
+      const cbPrimary = (env.CEREBRAS_MODEL || 'gpt-oss-120b').trim();
+      const seenCb = new Set<string>();
+      const pushCb = (list: ProviderTarget[], id: string, label: string, model: string) => {
+        if (!model || seenCb.has(model)) return;
+        seenCb.add(model);
+        list.push({
+          id,
+          label,
+          kind: 'openai-compat',
+          apiKey: cbKey,
+          baseUrl: 'https://api.cerebras.ai/v1',
+          model,
+          supportsVision: false,
+        });
+      };
+      pushCb(primaryTargets, 'cerebras', 'Cerebras', cbPrimary);
+      pushCb(backupTargets, 'cerebras-qwen', 'Cerebras Qwen', 'qwen-3-32b');
+      pushCb(backupTargets, 'cerebras-llama8b', 'Cerebras Llama 8B', 'llama3.1-8b');
       continue;
     }
 
     if (slot === 'mistral' && isValidKey(env.MISTRAL_API_KEY)) {
-      targets.push({
+      primaryTargets.push({
         id: 'mistral',
         label: 'Mistral',
         kind: 'openai-compat',
@@ -330,7 +344,7 @@ export function buildProviderChainFromEnv(
       isValidKey(env.OPENAI_COMPAT_API_KEY) &&
       isValidHttpUrl(env.OPENAI_COMPAT_BASE_URL)
     ) {
-      targets.push({
+      primaryTargets.push({
         id: 'custom',
         label: 'Custom OpenAI-Compatible',
         kind: 'openai-compat',
@@ -342,7 +356,7 @@ export function buildProviderChainFromEnv(
     }
   }
 
-  return targets;
+  return [...primaryTargets, ...backupTargets];
 }
 
 function extractStatusCode(err: unknown): number | undefined {
@@ -485,33 +499,38 @@ async function invokeOpenAiCompatProvider(
     'Content-Type': 'application/json',
     Authorization: `Bearer ${target.apiKey}`,
   };
-  if (target.id === 'openrouter') {
+  if (target.id.startsWith('openrouter')) {
     headers['X-Title'] = 'JarvisNotes';
   }
 
-  const body: Record<string, unknown> = {
-    model: target.model,
-    messages: [
-      { role: 'system', content: request.systemInstruction },
-      { role: 'user', content: request.prompt },
-    ],
-  };
-  if (request.jsonMode) {
-    body.response_format = { type: 'json_object' };
-  }
-
   const timeoutMs = request.timeoutMs ?? 45_000;
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Errore di rete/timeout';
-    throw new ProviderFailureError(msg, 'transient', 504);
+  const sendRequest = async (withJsonFormat: boolean): Promise<Response> => {
+    const body: Record<string, unknown> = {
+      model: target.model,
+      messages: [
+        { role: 'system', content: request.systemInstruction },
+        { role: 'user', content: request.prompt },
+      ],
+    };
+    if (withJsonFormat) {
+      body.response_format = { type: 'json_object' };
+    }
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Errore di rete/timeout';
+      throw new ProviderFailureError(msg, 'transient', 504);
+    }
+  };
+
+  let res = await sendRequest(Boolean(request.jsonMode));
+  if (res.status === 400 && request.jsonMode) {
+    res = await sendRequest(false);
   }
 
   const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
@@ -591,7 +610,7 @@ export class AiRouter {
       state.cooldownUntil = Date.now() + err.retryAfterMs;
       return;
     }
-    const baseMs = err.kind === 'quota' ? 120_000 : 25_000;
+    const baseMs = err.kind === 'quota' ? 60_000 : err.kind === 'rate_limit' ? 6_000 : 20_000;
     const backoff = Math.min(baseMs * 2 ** Math.min(state.failures - 1, 3), 600_000);
     state.cooldownUntil = Date.now() + backoff;
   }
@@ -628,8 +647,10 @@ export class AiRouter {
     const deadline = Date.now() + (request.totalBudgetMs ?? 48_000);
     let sawConfigError = false;
     let sawQuotaOrRate = false;
+    let sawNonQuotaFailure = false;
     let sawContextLimit = false;
     let lastError: ProviderFailureError | null = null;
+    const diagnostics: string[] = [];
     let retries = 0;
     let fallbacks = 0;
 
@@ -689,38 +710,52 @@ export class AiRouter {
                   'transient',
                 );
           lastError = failure;
+          const cleanDetail = sanitizeLogMessage(failure.message);
           console.warn(
-            `[AiRouter] role=${role} provider=${target.id} model=${target.model} attempt=${attempts} kind=${failure.kind} status=${failure.status ?? 'n/a'} msg=${sanitizeLogMessage(failure.message)}`,
+            `[AiRouter] role=${role} provider=${target.id} model=${target.model} attempt=${attempts} kind=${failure.kind} status=${failure.status ?? 'n/a'} msg=${cleanDetail}`,
           );
+          if (diagnostics.length < 6) {
+            diagnostics.push(`${target.model}: ${failure.status ?? failure.kind}`);
+          }
 
           if (failure.kind === 'context_limit') {
             sawContextLimit = true;
+            sawNonQuotaFailure = true;
             // Don't burn retries on oversized prompt; caller will split block or fall back to larger-context model
             break;
           }
 
           if (failure.kind === 'config') {
             sawConfigError = true;
+            sawNonQuotaFailure = true;
             this.recordFailure(target.id, failure);
             break;
           }
 
           if (failure.kind === 'quota' || failure.kind === 'rate_limit') {
             sawQuotaOrRate = true;
-            if (attempts < maxAttempts && failure.retryAfterMs && failure.retryAfterMs <= 2500) {
-              await new Promise((r) => setTimeout(r, failure.retryAfterMs));
+            const hasMoreCandidates = targetIdx < candidates.length - 1;
+            if (
+              !hasMoreCandidates &&
+              attempts < maxAttempts &&
+              failure.kind === 'rate_limit' &&
+              (!failure.retryAfterMs || failure.retryAfterMs <= 2500) &&
+              deadline - Date.now() > 5000
+            ) {
+              await new Promise((r) => setTimeout(r, Math.min(failure.retryAfterMs ?? 1100, 2500)));
               continue;
             }
             this.recordFailure(target.id, failure);
             break;
           }
 
+          sawNonQuotaFailure = true;
           if (failure.status === 404 || failure.status === 400) {
             this.recordFailure(target.id, failure);
             break;
           }
 
-          if (attempts < maxAttempts) {
+          if (attempts < maxAttempts && deadline - Date.now() > 4500) {
             await new Promise((r) => setTimeout(r, 450));
             continue;
           }
@@ -730,27 +765,35 @@ export class AiRouter {
       }
     }
 
-    if (sawContextLimit) {
+    const detailSuffix = diagnostics.length > 0 ? ` [${diagnostics.join(' | ')}]` : '';
+
+    if (sawContextLimit && (!sawQuotaOrRate || lastError?.kind === 'context_limit')) {
       throw new ProviderFailureError(
-        'Il blocco supera la finestra di contesto del modello e verrà suddiviso automaticamente.',
+        `Il blocco supera la finestra di contesto del modello e verrà suddiviso automaticamente.${detailSuffix}`,
         'context_limit',
         413,
       );
     }
     if (sawConfigError && !sawQuotaOrRate && lastError?.kind === 'config') {
       throw new ProviderFailureError(
-        'Configurazione API non valida o chiave mancante. Controlla le chiavi server dei provider.',
+        `Configurazione API non valida o chiave mancante. Controlla le chiavi server dei provider.${detailSuffix}`,
         'config',
+      );
+    }
+    if (sawQuotaOrRate && !sawNonQuotaFailure) {
+      throw new ProviderFailureError(
+        `Tutti i provider AI disponibili hanno temporaneamente esaurito la quota o il limite di richieste. I progressi salvati sono al sicuro: riprova tra poco.${detailSuffix}`,
+        'quota',
       );
     }
     if (sawQuotaOrRate) {
       throw new ProviderFailureError(
-        'Tutti i provider AI disponibili hanno temporaneamente esaurito la quota o il limite di richieste. I progressi salvati sono al sicuro: riprova tra poco.',
+        `Nessun provider AI ha completato la richiesta (alcuni hanno raggiunto il limite temporaneo e altri hanno restituito errore di modello/rete). I progressi salvati sono al sicuro: riprova tra poco.${detailSuffix}`,
         'quota',
       );
     }
     throw new ProviderFailureError(
-      'I servizi AI sono temporaneamente non disponibili. I progressi salvati sono stati conservati: riprova tra qualche istante.',
+      `I servizi AI sono temporaneamente non disponibili. I progressi salvati sono stati conservati: riprova tra qualche istante.${detailSuffix}`,
       'transient',
     );
   }

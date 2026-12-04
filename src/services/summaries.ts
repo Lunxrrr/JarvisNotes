@@ -31,7 +31,7 @@ export function getConfiguredSummaryConcurrency(): number {
   if (Number.isFinite(raw) && raw >= 1 && raw <= 6) {
     return Math.floor(raw);
   }
-  return 3;
+  return 2;
 }
 
 class SummaryApiError extends Error {
@@ -578,8 +578,13 @@ export async function generateOrResumeSummary(
       record.currentPhase = 'analyzing';
       await emit('Fase 1/4 · Analisi rapida dell’indice completo e dei macroargomenti…');
 
-      const compactIndex = buildCompactDocumentIndex(extracted.segments);
-      const overviewImages = pickImagesForSegments(extracted.segments, 4);
+      const compactIndex = buildCompactDocumentIndex(extracted.segments, 11_000);
+      const totalExtractedTextChars = extracted.segments.reduce(
+        (acc, seg) => acc + seg.text.trim().length,
+        0,
+      );
+      const overviewImages =
+        totalExtractedTextChars < 1200 ? pickImagesForSegments(extracted.segments, 4) : [];
 
       const phaseAResp = await phaseCaller<DocumentOutline>({
         userId,

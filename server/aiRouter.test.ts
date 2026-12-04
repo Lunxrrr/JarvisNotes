@@ -107,8 +107,9 @@ test('buildProviderChainFromEnv honors AI_PROVIDER_ORDER, role models, and ignor
   );
   assert.equal(fastChain[0].model, 'gemini-3.1-flash-lite');
   assert.equal(fastChain[1].model, 'gemini-4-hydrogen');
-  assert.equal(fastChain[2].model, 'gemini-2.5-flash');
-  assert.equal(fastChain[3].model, 'llama-3.1-8b-instant');
+  assert.equal(fastChain[2].model, 'openai/gpt-oss-20b');
+  assert.ok(fastChain.some((t) => t.model === 'gemini-3.8-flash'));
+  assert.ok(fastChain.some((t) => t.model === 'gemini-2.5-flash'));
 
   const capableChain = buildProviderChainFromEnv(
     {
@@ -120,7 +121,11 @@ test('buildProviderChainFromEnv honors AI_PROVIDER_ORDER, role models, and ignor
   );
   assert.deepEqual(
     capableChain.map((t) => `${t.id}:${t.model}`),
-    ['groq:llama-3.3-70b-versatile'],
+    [
+      'groq:openai/gpt-oss-120b',
+      'groq-oss-20b:openai/gpt-oss-20b',
+      'groq-llama:llama-3.3-70b-versatile',
+    ],
   );
 });
 
@@ -174,3 +179,50 @@ test('AiRouter immediately fails over on 404 or context_limit without burning re
   );
   assert.deepEqual(calls, ['provider-a']);
 });
+
+test('buildProviderChainFromEnv orders primary providers cross-provider before backup models', () => {
+  const chain = buildProviderChainFromEnv(
+    {
+      AI_PROVIDER_ORDER: 'gemini,groq,openrouter,cerebras',
+      GEMINI_API_KEY: 'key-gem',
+      GROQ_API_KEY: 'key-groq',
+      OPENROUTER_API_KEY: 'key-or',
+      CEREBRAS_API_KEY: 'key-cb',
+    },
+    'long_context',
+  );
+  const firstFiveIds = chain.slice(0, 5).map((t) => t.id);
+  assert.deepEqual(firstFiveIds, [
+    'gemini-primary',
+    'gemini-lite',
+    'groq',
+    'openrouter',
+    'cerebras',
+  ]);
+  assert.equal(chain.find((t) => t.id === 'openrouter')?.model, 'openrouter/free');
+  assert.equal(chain.find((t) => t.id === 'cerebras')?.model, 'gpt-oss-120b');
+});
+
+test('AiRouter reports distinct message with [model: status] diagnostics for mixed quota + 404 failures', async () => {
+  const mixedRouter = new AiRouter({
+    getChain: () => MOCK_CHAIN,
+    invoker: async (target) => {
+      if (target.id === 'provider-a') {
+        throw new ProviderFailureError('Rate limit exceeded', 'rate_limit', 429, 30_000);
+      }
+      throw new ProviderFailureError('Model retired', 'transient', 404);
+    },
+  });
+
+  await assert.rejects(
+    () => mixedRouter.generate({ systemInstruction: 's', prompt: 'p' }),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderFailureError);
+      assert.ok(err.message.includes('errore di modello/rete'));
+      assert.ok(err.message.includes('model-a: 429'));
+      assert.ok(err.message.includes('model-b: 404'));
+      return true;
+    },
+  );
+});
+
