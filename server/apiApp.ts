@@ -3,6 +3,7 @@ import {
   checkSummaryRateLimit,
   handleClassifyUpload,
   handleHealth,
+  handleStudyGenerate,
   handleSummaryPhase,
   hasServerSupabaseConfig,
   readJsonBody,
@@ -16,6 +17,7 @@ export {
   checkSummaryRateLimit,
   handleClassifyUpload,
   handleHealth,
+  handleStudyGenerate,
   handleSummaryPhase,
   hasServerSupabaseConfig,
   readJsonBody,
@@ -34,6 +36,9 @@ export function createApiApp(): express.Express {
   });
   app.post('/api/summaries/phase', (req, res) => {
     void handleSummaryPhase(req, res);
+  });
+  app.post('/api/study/generate', (req, res) => {
+    void handleStudyGenerate(req, res);
   });
   return app;
 }

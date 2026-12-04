@@ -1,4 +1,44 @@
-export type AiTaskRole = 'fast' | 'long_context' | 'capable';
+export type AiTaskRole =
+  | 'fast'
+  | 'long_context'
+  | 'capable'
+  | 'explain_short'
+  | 'flashcards'
+  | 'quiz';
+
+export type StudyToolMode = 'quiz' | 'flashcards' | 'explain_short';
+
+export type QuizQuestion = {
+  id: string;
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+  sourceRef?: string;
+};
+
+export type FlashcardItem = {
+  id: string;
+  front: string;
+  back: string;
+  hint?: string;
+  sourceRef?: string;
+};
+
+export type StudyArtifactRecord = {
+  id: string;
+  documentId: string;
+  userId: string;
+  mode: 'quiz' | 'flashcards';
+  scopeKey: string;
+  title: string;
+  questions?: QuizQuestion[];
+  flashcards?: FlashcardItem[];
+  sourceMode: 'summary_cache' | 'document_excerpt';
+  providerUsed: string;
+  modelUsed: string;
+  updatedAt: string;
+};
 
 export type ExtractedSegment = {
   index: number;

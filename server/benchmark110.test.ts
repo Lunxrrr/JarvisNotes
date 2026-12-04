@@ -184,7 +184,7 @@ test('110-slide Java Exceptions deck: compact index covers 100% slides and Map-R
   const simulateRouterChain: ProviderTarget[] = [
     { id: 'fast', label: 'Gemini Lite', kind: 'gemini', apiKey: 'k', model: 'gemini-3.1-flash-lite', supportsVision: true },
     { id: 'primary', label: 'Gemini', kind: 'gemini', apiKey: 'k', model: 'gemini-4-hydrogen', supportsVision: true },
-    { id: 'backup', label: 'Groq', kind: 'openai-compat', apiKey: 'k', model: 'llama-3.3-70b-versatile', baseUrl: 'https://x.invalid/v1', supportsVision: false },
+    { id: 'backup', label: 'Groq', kind: 'openai-compat', apiKey: 'k', model: 'openai/gpt-oss-120b', baseUrl: 'https://x.invalid/v1', supportsVision: false },
   ];
 
   let failOnceId: string | null = mapChunks[2].id;

@@ -1,5 +1,10 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { AiTaskRole } from '../src/utils/summaryTypes.js';
+import {
+  type CooldownStore,
+  DistributedCooldownStore,
+  type ProviderCooldownState,
+} from './cooldownStore.js';
 
 export type ProviderKind = 'gemini' | 'openai-compat';
 
@@ -86,11 +91,7 @@ export class ProviderFailureError extends Error {
   }
 }
 
-type ProviderCooldownState = {
-  failures: number;
-  cooldownUntil: number;
-  disabledReason?: string;
-};
+// Cooldown state type imported from ./cooldownStore.js
 
 export type ProviderHealthState = {
   avgLatencyMs: number;
@@ -116,7 +117,7 @@ export function getTargetTokenLimits(target: Pick<ProviderTarget, 'id' | 'model'
     return { maxContextTokens: 900_000, safeTpmTokens: 180_000 };
   }
   if (target.id.startsWith('groq') || target.id === 'groq') {
-    if (m.includes('llama-3.3-70b')) {
+    if (m.includes('qwen') || m.includes('llama-3.3-70b')) {
       return { maxContextTokens: 120_000, safeTpmTokens: 5_200 };
     }
     return { maxContextTokens: 120_000, safeTpmTokens: 8_500 };
@@ -129,6 +130,15 @@ export function getTargetTokenLimits(target: Pick<ProviderTarget, 'id' | 'model'
   }
   if (target.id.startsWith('mistral')) {
     return { maxContextTokens: 32_000, safeTpmTokens: 20_000 };
+  }
+  if (target.id.startsWith('github')) {
+    return { maxContextTokens: 120_000, safeTpmTokens: 12_000 };
+  }
+  if (target.id.startsWith('cloudflare')) {
+    return { maxContextTokens: 80_000, safeTpmTokens: 24_000 };
+  }
+  if (target.id.startsWith('huggingface')) {
+    return { maxContextTokens: 120_000, safeTpmTokens: 20_000 };
   }
   return { maxContextTokens: 120_000, safeTpmTokens: 40_000 };
 }
@@ -216,10 +226,30 @@ export function classifyProviderError(
   return 'transient';
 }
 
+export function sanitizeApiKey(value: string | undefined): string {
+  if (!value) return '';
+  return value.trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
 function isValidKey(value: string | undefined): value is string {
-  if (!value) return false;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && !PLACEHOLDER_KEYS.has(trimmed);
+  const cleaned = sanitizeApiKey(value);
+  return cleaned.length > 0 && !PLACEHOLDER_KEYS.has(cleaned);
+}
+
+function extractApiKeys(singleValue: string | undefined, listValue: string | undefined): string[] {
+  const rawParts = [
+    ...(listValue ? listValue.split(/[\s,;]+/) : []),
+    ...(singleValue ? singleValue.split(/[\s,;]+/) : []),
+  ];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const part of rawParts) {
+    const cleaned = sanitizeApiKey(part);
+    if (!cleaned || PLACEHOLDER_KEYS.has(cleaned) || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    keys.push(cleaned);
+  }
+  return keys;
 }
 
 function isValidHttpUrl(value: string | undefined): value is string {
@@ -233,7 +263,17 @@ function isValidHttpUrl(value: string | undefined): value is string {
 }
 
 export function getProviderFamily(id: string): string {
-  for (const family of ['gemini', 'groq', 'openrouter', 'cerebras', 'mistral', 'custom']) {
+  for (const family of [
+    'gemini',
+    'groq',
+    'openrouter',
+    'cerebras',
+    'github',
+    'cloudflare',
+    'huggingface',
+    'mistral',
+    'custom',
+  ]) {
     if (id === family || id.startsWith(`${family}-`)) return family;
   }
   return id;
@@ -255,164 +295,307 @@ export function getActiveProviderFamiliesFromEnv(
   return families;
 }
 
+export function isCompactWorkloadRole(taskRole: AiTaskRole): boolean {
+  return (
+    taskRole === 'fast' ||
+    taskRole === 'explain_short' ||
+    taskRole === 'flashcards' ||
+    taskRole === 'quiz'
+  );
+}
+
 export function buildProviderChainFromEnv(
   env: Record<string, string | undefined> = process.env,
   taskRole: AiTaskRole = 'long_context',
 ): ProviderTarget[] {
-  const orderRaw = env.AI_PROVIDER_ORDER || 'gemini,groq,openrouter,cerebras,mistral,custom';
+  const orderRaw =
+    env.AI_PROVIDER_ORDER ||
+    'gemini,groq,openrouter,cerebras,github,cloudflare,huggingface,mistral,custom';
+  const compactRole = isCompactWorkloadRole(taskRole);
   const order = orderRaw
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
   const primaryTargets: ProviderTarget[] = [];
+  const extraKeyTargets: ProviderTarget[] = [];
   const backupTargets: ProviderTarget[] = [];
 
   for (const slot of order) {
-    if (slot === 'gemini' && isValidKey(env.GEMINI_API_KEY)) {
-      const apiKey = env.GEMINI_API_KEY.trim();
-      const hydrogenModel = (env.GEMINI_SUMMARY_MODEL || 'gemini-4-hydrogen').trim();
-      const liteModel = (env.GEMINI_SUMMARY_FALLBACK_MODEL || 'gemini-3.1-flash-lite').trim();
-      const fastModel = (env.GEMINI_FAST_MODEL || liteModel).trim();
-      const capableModel = (env.GEMINI_CAPABLE_MODEL || hydrogenModel).trim();
-      const seenGemini = new Set<string>();
+    if (slot === 'gemini') {
+      const geminiKeys = extractApiKeys(env.GEMINI_API_KEY, env.GEMINI_API_KEYS);
+      if (geminiKeys.length === 0) continue;
+      const hydrogenModel = sanitizeApiKey(env.GEMINI_SUMMARY_MODEL) || 'gemini-4-hydrogen';
+      const liteModel = sanitizeApiKey(env.GEMINI_SUMMARY_FALLBACK_MODEL) || 'gemini-3.1-flash-lite';
+      const fastModel = sanitizeApiKey(env.GEMINI_FAST_MODEL) || liteModel;
+      const capableModel = sanitizeApiKey(env.GEMINI_CAPABLE_MODEL) || hydrogenModel;
 
-      const pushGemini = (
-        list: ProviderTarget[],
-        id: string,
-        label: string,
-        model: string,
-        thinkingLevel?: ThinkingLevel,
-      ) => {
-        if (!model || seenGemini.has(model)) return;
-        seenGemini.add(model);
-        list.push({
-          id,
-          label,
-          kind: 'gemini',
+      geminiKeys.forEach((apiKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const primaryDest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        const seenGemini = new Set<string>();
+
+        const pushGemini = (
+          list: ProviderTarget[],
+          id: string,
+          label: string,
+          model: string,
+          thinkingLevel?: ThinkingLevel,
+        ) => {
+          if (!model || seenGemini.has(model)) return;
+          seenGemini.add(model);
+          list.push({
+            id: `${id}${suffix}`,
+            label: `${label}${labelSuffix}`,
+            kind: 'gemini',
+            apiKey,
+            model,
+            supportsVision: true,
+            ...(thinkingLevel ? { thinkingLevel } : {}),
+          });
+        };
+
+        if (compactRole) {
+          pushGemini(primaryDest, 'gemini-lite', 'Google Gemini Lite', fastModel);
+          pushGemini(primaryDest, 'gemini-primary', 'Google Gemini', hydrogenModel, ThinkingLevel.LOW);
+        } else if (taskRole === 'capable') {
+          pushGemini(
+            primaryDest,
+            'gemini-capable',
+            'Google Gemini',
+            capableModel,
+            capableModel === 'gemini-4-hydrogen' ? ThinkingLevel.MEDIUM : undefined,
+          );
+          pushGemini(primaryDest, 'gemini-lite', 'Google Gemini Lite', liteModel);
+        } else {
+          pushGemini(
+            primaryDest,
+            'gemini-primary',
+            'Google Gemini',
+            hydrogenModel,
+            hydrogenModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : undefined,
+          );
+          pushGemini(primaryDest, 'gemini-lite', 'Google Gemini Lite', liteModel);
+        }
+
+        if (keyIdx === 0) {
+          if (taskRole === 'explain_short') {
+            pushGemini(backupTargets, 'gemini-35-lite', 'Google Gemini 3.5 Lite', 'gemini-3.5-flash-lite');
+            pushGemini(backupTargets, 'gemini-38-flash', 'Google Gemini 3.8 Flash', 'gemini-3.8-flash');
+          } else {
+            pushGemini(backupTargets, 'gemini-38-flash', 'Google Gemini 3.8 Flash', 'gemini-3.8-flash');
+            pushGemini(backupTargets, 'gemini-35-lite', 'Google Gemini 3.5 Lite', 'gemini-3.5-flash-lite');
+          }
+        }
+      });
+      continue;
+    }
+
+    if (slot === 'groq') {
+      const groqKeys = extractApiKeys(env.GROQ_API_KEY, env.GROQ_API_KEYS);
+      if (groqKeys.length === 0) continue;
+      const groqPrimary = compactRole
+        ? sanitizeApiKey(env.GROQ_FAST_MODEL) || sanitizeApiKey(env.GROQ_MODEL) || 'openai/gpt-oss-20b'
+        : sanitizeApiKey(env.GROQ_MODEL) || 'openai/gpt-oss-120b';
+
+      groqKeys.forEach((groqKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const primaryDest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        const seenGroq = new Set<string>();
+        const pushGroq = (list: ProviderTarget[], id: string, label: string, model: string) => {
+          if (!model || seenGroq.has(model)) return;
+          seenGroq.add(model);
+          list.push({
+            id: `${id}${suffix}`,
+            label: `${label}${labelSuffix}`,
+            kind: 'openai-compat',
+            apiKey: groqKey,
+            baseUrl: 'https://api.groq.com/openai/v1',
+            model,
+            supportsVision: false,
+          });
+        };
+        pushGroq(primaryDest, 'groq', 'Groq', groqPrimary);
+        if (keyIdx === 0) {
+          pushGroq(backupTargets, 'groq-oss-20b', 'Groq OSS 20B', 'openai/gpt-oss-20b');
+          pushGroq(backupTargets, 'groq-oss-120b', 'Groq OSS 120B', 'openai/gpt-oss-120b');
+          pushGroq(backupTargets, 'groq-qwen', 'Groq Qwen', 'qwen/qwen3.8-27b');
+        }
+      });
+      continue;
+    }
+
+    if (slot === 'openrouter') {
+      const orKeys = extractApiKeys(env.OPENROUTER_API_KEY, env.OPENROUTER_API_KEYS);
+      if (orKeys.length === 0) continue;
+      const orPrimary = sanitizeApiKey(env.OPENROUTER_MODEL) || 'openrouter/free';
+
+      orKeys.forEach((orKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const primaryDest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        const seenOr = new Set<string>();
+        const pushOr = (list: ProviderTarget[], id: string, label: string, model: string) => {
+          if (!model || seenOr.has(model)) return;
+          seenOr.add(model);
+          list.push({
+            id: `${id}${suffix}`,
+            label: `${label}${labelSuffix}`,
+            kind: 'openai-compat',
+            apiKey: orKey,
+            baseUrl: 'https://openrouter.ai/api/v1',
+            model,
+            supportsVision: false,
+          });
+        };
+        pushOr(primaryDest, 'openrouter', 'OpenRouter', orPrimary);
+        if (keyIdx === 0) {
+          pushOr(backupTargets, 'openrouter-free', 'OpenRouter Free', 'openrouter/free');
+          pushOr(backupTargets, 'openrouter-gemma', 'OpenRouter Gemma', 'google/gemma-4-31b-it:free');
+          pushOr(
+            backupTargets,
+            'openrouter-gemma-26b',
+            'OpenRouter Gemma 26B',
+            'google/gemma-4-26b-a4b-it:free',
+          );
+        }
+      });
+      continue;
+    }
+
+    if (slot === 'cerebras') {
+      const cbKeys = extractApiKeys(env.CEREBRAS_API_KEY, env.CEREBRAS_API_KEYS);
+      if (cbKeys.length === 0) continue;
+      const cbPrimary =
+        taskRole === 'explain_short'
+          ? sanitizeApiKey(env.CEREBRAS_FAST_MODEL) || 'llama3.1-8b'
+          : taskRole === 'flashcards' || taskRole === 'quiz' || taskRole === 'fast'
+            ? sanitizeApiKey(env.CEREBRAS_FAST_MODEL) || 'qwen-3-32b'
+            : sanitizeApiKey(env.CEREBRAS_MODEL) || 'gpt-oss-120b';
+
+      cbKeys.forEach((cbKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const primaryDest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        const seenCb = new Set<string>();
+        const pushCb = (list: ProviderTarget[], id: string, label: string, model: string) => {
+          if (!model || seenCb.has(model)) return;
+          seenCb.add(model);
+          list.push({
+            id: `${id}${suffix}`,
+            label: `${label}${labelSuffix}`,
+            kind: 'openai-compat',
+            apiKey: cbKey,
+            baseUrl: 'https://api.cerebras.ai/v1',
+            model,
+            supportsVision: false,
+          });
+        };
+        pushCb(primaryDest, 'cerebras', 'Cerebras', cbPrimary);
+        if (keyIdx === 0) {
+          pushCb(backupTargets, 'cerebras-qwen', 'Cerebras Qwen', 'qwen-3-32b');
+          pushCb(backupTargets, 'cerebras-llama8b', 'Cerebras Llama 8B', 'llama3.1-8b');
+          pushCb(backupTargets, 'cerebras-oss-120b', 'Cerebras OSS 120B', 'gpt-oss-120b');
+        }
+      });
+      continue;
+    }
+
+    if (slot === 'github') {
+      const ghKeys = extractApiKeys(env.GITHUB_MODELS_TOKEN, env.GITHUB_MODELS_TOKENS);
+      if (ghKeys.length === 0) continue;
+      const ghModel = compactRole
+        ? sanitizeApiKey(env.GITHUB_MODELS_FAST_MODEL) || 'openai/gpt-4o-mini'
+        : sanitizeApiKey(env.GITHUB_MODELS_MODEL) || 'openai/gpt-4.1-mini';
+      ghKeys.forEach((apiKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const dest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        dest.push({
+          id: `github${suffix}`,
+          label: `GitHub Models${labelSuffix}`,
+          kind: 'openai-compat',
           apiKey,
-          model,
-          supportsVision: true,
-          ...(thinkingLevel ? { thinkingLevel } : {}),
-        });
-      };
-
-      if (taskRole === 'fast') {
-        pushGemini(primaryTargets, 'gemini-lite', 'Google Gemini Lite', fastModel);
-        pushGemini(primaryTargets, 'gemini-primary', 'Google Gemini', hydrogenModel, ThinkingLevel.LOW);
-      } else if (taskRole === 'capable') {
-        pushGemini(
-          primaryTargets,
-          'gemini-capable',
-          'Google Gemini',
-          capableModel,
-          capableModel === 'gemini-4-hydrogen' ? ThinkingLevel.MEDIUM : undefined,
-        );
-        pushGemini(primaryTargets, 'gemini-lite', 'Google Gemini Lite', liteModel);
-      } else {
-        pushGemini(
-          primaryTargets,
-          'gemini-primary',
-          'Google Gemini',
-          hydrogenModel,
-          hydrogenModel === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : undefined,
-        );
-        pushGemini(primaryTargets, 'gemini-lite', 'Google Gemini Lite', liteModel);
-      }
-
-      pushGemini(backupTargets, 'gemini-38-flash', 'Google Gemini 3.8 Flash', 'gemini-3.8-flash');
-      pushGemini(backupTargets, 'gemini-35-lite', 'Google Gemini 3.5 Lite', 'gemini-3.5-flash-lite');
-      continue;
-    }
-
-    if (slot === 'groq' && isValidKey(env.GROQ_API_KEY)) {
-      const groqKey = env.GROQ_API_KEY.trim();
-      const groqPrimary =
-        taskRole === 'fast'
-          ? (env.GROQ_FAST_MODEL || env.GROQ_MODEL || 'openai/gpt-oss-20b').trim()
-          : (env.GROQ_MODEL || 'openai/gpt-oss-120b').trim();
-      const seenGroq = new Set<string>();
-      const pushGroq = (list: ProviderTarget[], id: string, label: string, model: string) => {
-        if (!model || seenGroq.has(model)) return;
-        seenGroq.add(model);
-        list.push({
-          id,
-          label,
-          kind: 'openai-compat',
-          apiKey: groqKey,
-          baseUrl: 'https://api.groq.com/openai/v1',
-          model,
+          baseUrl: 'https://models.github.ai/inference',
+          model: ghModel,
           supportsVision: false,
         });
-      };
-      pushGroq(primaryTargets, 'groq', 'Groq', groqPrimary);
-      pushGroq(backupTargets, 'groq-oss-20b', 'Groq OSS 20B', 'openai/gpt-oss-20b');
-      pushGroq(backupTargets, 'groq-oss-120b', 'Groq OSS 120B', 'openai/gpt-oss-120b');
-      pushGroq(backupTargets, 'groq-llama', 'Groq Llama', 'llama-3.3-70b-versatile');
+        if (keyIdx === 0 && ghModel !== 'openai/gpt-4o-mini') {
+          backupTargets.push({
+            id: 'github-mini',
+            label: 'GitHub Models Mini',
+            kind: 'openai-compat',
+            apiKey,
+            baseUrl: 'https://models.github.ai/inference',
+            model: 'openai/gpt-4o-mini',
+            supportsVision: false,
+          });
+        }
+      });
       continue;
     }
 
-    if (slot === 'openrouter' && isValidKey(env.OPENROUTER_API_KEY)) {
-      const orKey = env.OPENROUTER_API_KEY.trim();
-      const orPrimary = (env.OPENROUTER_MODEL || 'openrouter/free').trim();
-      const seenOr = new Set<string>();
-      const pushOr = (list: ProviderTarget[], id: string, label: string, model: string) => {
-        if (!model || seenOr.has(model)) return;
-        seenOr.add(model);
-        list.push({
-          id,
-          label,
+    if (slot === 'cloudflare') {
+      const cfAccount = sanitizeApiKey(env.CLOUDFLARE_ACCOUNT_ID);
+      const cfKeys = extractApiKeys(env.CLOUDFLARE_API_TOKEN, env.CLOUDFLARE_API_TOKENS);
+      if (!cfAccount || cfKeys.length === 0) continue;
+      const cfModel =
+        sanitizeApiKey(env.CLOUDFLARE_AI_MODEL) || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+      cfKeys.forEach((apiKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const dest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        dest.push({
+          id: `cloudflare${suffix}`,
+          label: `Cloudflare AI${labelSuffix}`,
           kind: 'openai-compat',
-          apiKey: orKey,
-          baseUrl: 'https://openrouter.ai/api/v1',
-          model,
+          apiKey,
+          baseUrl: `https://api.cloudflare.com/client/v4/accounts/${cfAccount}/ai/v1`,
+          model: cfModel,
           supportsVision: false,
         });
-      };
-      pushOr(primaryTargets, 'openrouter', 'OpenRouter', orPrimary);
-      pushOr(backupTargets, 'openrouter-free', 'OpenRouter Free', 'openrouter/free');
-      pushOr(backupTargets, 'openrouter-gemma', 'OpenRouter Gemma', 'google/gemma-4-31b-it:free');
-      pushOr(
-        backupTargets,
-        'openrouter-llama',
-        'OpenRouter Llama',
-        'meta-llama/llama-3.3-70b-instruct:free',
-      );
+      });
       continue;
     }
 
-    if (slot === 'cerebras' && isValidKey(env.CEREBRAS_API_KEY)) {
-      const cbKey = env.CEREBRAS_API_KEY.trim();
-      const cbPrimary = (env.CEREBRAS_MODEL || 'gpt-oss-120b').trim();
-      const seenCb = new Set<string>();
-      const pushCb = (list: ProviderTarget[], id: string, label: string, model: string) => {
-        if (!model || seenCb.has(model)) return;
-        seenCb.add(model);
-        list.push({
-          id,
-          label,
+    if (slot === 'huggingface') {
+      const hfKeys = extractApiKeys(env.HF_TOKEN || env.HUGGINGFACE_API_KEY, env.HF_TOKENS);
+      if (hfKeys.length === 0) continue;
+      const hfModel = sanitizeApiKey(env.HF_MODEL) || 'meta-llama/Llama-3.1-8B-Instruct';
+      hfKeys.forEach((apiKey, keyIdx) => {
+        const suffix = keyIdx === 0 ? '' : `-k${keyIdx + 1}`;
+        const labelSuffix = keyIdx === 0 ? '' : ` #${keyIdx + 1}`;
+        const dest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        dest.push({
+          id: `huggingface${suffix}`,
+          label: `Hugging Face${labelSuffix}`,
           kind: 'openai-compat',
-          apiKey: cbKey,
-          baseUrl: 'https://api.cerebras.ai/v1',
-          model,
+          apiKey,
+          baseUrl: 'https://router.huggingface.co/v1',
+          model: hfModel,
           supportsVision: false,
         });
-      };
-      pushCb(primaryTargets, 'cerebras', 'Cerebras', cbPrimary);
-      pushCb(backupTargets, 'cerebras-qwen', 'Cerebras Qwen', 'qwen-3-32b');
-      pushCb(backupTargets, 'cerebras-llama8b', 'Cerebras Llama 8B', 'llama3.1-8b');
+      });
       continue;
     }
 
-    if (slot === 'mistral' && isValidKey(env.MISTRAL_API_KEY)) {
-      primaryTargets.push({
-        id: 'mistral',
-        label: 'Mistral',
-        kind: 'openai-compat',
-        apiKey: env.MISTRAL_API_KEY.trim(),
-        baseUrl: 'https://api.mistral.ai/v1',
-        model: (env.MISTRAL_MODEL || 'mistral-small-latest').trim(),
-        supportsVision: false,
+    if (slot === 'mistral') {
+      const mistralKeys = extractApiKeys(env.MISTRAL_API_KEY, env.MISTRAL_API_KEYS);
+      if (mistralKeys.length === 0) continue;
+      const mistralModel = sanitizeApiKey(env.MISTRAL_MODEL) || 'mistral-small-latest';
+      mistralKeys.forEach((apiKey, keyIdx) => {
+        const dest = keyIdx === 0 ? primaryTargets : extraKeyTargets;
+        dest.push({
+          id: keyIdx === 0 ? 'mistral' : `mistral-k${keyIdx + 1}`,
+          label: keyIdx === 0 ? 'Mistral' : `Mistral #${keyIdx + 1}`,
+          kind: 'openai-compat',
+          apiKey,
+          baseUrl: 'https://api.mistral.ai/v1',
+          model: mistralModel,
+          supportsVision: false,
+        });
       });
       continue;
     }
@@ -426,15 +609,15 @@ export function buildProviderChainFromEnv(
         id: 'custom',
         label: 'Custom OpenAI-Compatible',
         kind: 'openai-compat',
-        apiKey: env.OPENAI_COMPAT_API_KEY.trim(),
+        apiKey: sanitizeApiKey(env.OPENAI_COMPAT_API_KEY),
         baseUrl: env.OPENAI_COMPAT_BASE_URL.trim().replace(/\/+$/, ''),
-        model: (env.OPENAI_COMPAT_MODEL || 'gpt-4o-mini').trim(),
+        model: sanitizeApiKey(env.OPENAI_COMPAT_MODEL) || 'gpt-4o-mini',
         supportsVision: false,
       });
     }
   }
 
-  return [...primaryTargets, ...backupTargets];
+  return [...primaryTargets, ...extraKeyTargets, ...backupTargets];
 }
 
 function extractStatusCode(err: unknown): number | undefined {
@@ -643,7 +826,7 @@ async function invokeOpenAiCompatProvider(
 }
 
 export class AiRouter {
-  private readonly cooldowns = new Map<string, ProviderCooldownState>();
+  private readonly cooldownStore: CooldownStore;
   private readonly health = new Map<string, ProviderHealthState>();
   private readonly invoker: (
     target: ProviderTarget,
@@ -654,7 +837,9 @@ export class AiRouter {
   constructor(options?: {
     getChain?: (taskRole: AiTaskRole) => ProviderTarget[];
     invoker?: (target: ProviderTarget, req: AiCallRequest) => Promise<RawInvokeOutput | string>;
+    cooldownStore?: CooldownStore;
   }) {
+    this.cooldownStore = options?.cooldownStore ?? new DistributedCooldownStore();
     this.getChain =
       options?.getChain ?? ((role) => buildProviderChainFromEnv(process.env, role));
     this.invoker =
@@ -666,11 +851,7 @@ export class AiRouter {
   }
 
   private getCooldown(id: string): ProviderCooldownState {
-    const existing = this.cooldowns.get(id);
-    if (existing) return existing;
-    const fresh: ProviderCooldownState = { failures: 0, cooldownUntil: 0 };
-    this.cooldowns.set(id, fresh);
-    return fresh;
+    return this.cooldownStore.get(id);
   }
 
   private getHealth(id: string): ProviderHealthState {
@@ -691,11 +872,22 @@ export class AiRouter {
     h.failureCount += 1;
     h.lastUsedAt = Date.now();
 
-    const state = this.getCooldown(id);
-    state.failures += 1;
+    const prev = this.getCooldown(id);
+    const next: ProviderCooldownState = {
+      failures: prev.failures + 1,
+      cooldownUntil: prev.cooldownUntil,
+      ...(prev.disabledReason ? { disabledReason: prev.disabledReason } : {}),
+    };
     if (err.kind === 'config') {
-      state.disabledReason = 'Chiave API non valida o autorizzazione mancante.';
-      state.cooldownUntil = Date.now() + 10 * 60_000;
+      next.disabledReason = 'Chiave API non valida o autorizzazione mancante.';
+      next.cooldownUntil = Date.now() + 10 * 60_000;
+      this.cooldownStore.set(id, next);
+      return;
+    }
+    if (err.status === 402) {
+      next.disabledReason = 'Piano gratuito o credito non attivo sul provider (HTTP 402).';
+      next.cooldownUntil = Date.now() + 10 * 60_000;
+      this.cooldownStore.set(id, next);
       return;
     }
     if (err.kind === 'context_limit') {
@@ -703,16 +895,18 @@ export class AiRouter {
       return;
     }
     if (err.retryAfterMs && err.retryAfterMs > 0) {
-      state.cooldownUntil = Date.now() + err.retryAfterMs;
+      next.cooldownUntil = Date.now() + err.retryAfterMs;
+      this.cooldownStore.set(id, next);
       return;
     }
     const baseMs = err.kind === 'quota' ? 60_000 : err.kind === 'rate_limit' ? 6_000 : 20_000;
-    const backoff = Math.min(baseMs * 2 ** Math.min(state.failures - 1, 3), 600_000);
-    state.cooldownUntil = Date.now() + backoff;
+    const backoff = Math.min(baseMs * 2 ** Math.min(next.failures - 1, 3), 600_000);
+    next.cooldownUntil = Date.now() + backoff;
+    this.cooldownStore.set(id, next);
   }
 
   private recordSuccess(id: string, latencyMs: number): void {
-    this.cooldowns.set(id, { failures: 0, cooldownUntil: 0 });
+    this.cooldownStore.reset(id);
     const h = this.getHealth(id);
     const boundedLatency = Math.max(10, latencyMs);
     h.avgLatencyMs =
@@ -785,6 +979,8 @@ export class AiRouter {
         ? visionFilteredChain.filter((t) => !excludeSet.has(getProviderFamily(t.id)))
         : visionFilteredChain;
     const eligibleChain = nonExcluded.length > 0 ? nonExcluded : visionFilteredChain;
+
+    await this.cooldownStore.syncFromRemote(eligibleChain.map((t) => t.id));
 
     const readyTargets = eligibleChain.filter((t) => this.getCooldown(t.id).cooldownUntil <= now);
     const activeCandidates =

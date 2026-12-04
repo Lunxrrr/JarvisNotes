@@ -6,6 +6,7 @@ import {
   getActiveProviderFamiliesFromEnv,
   getProviderFamily,
   ProviderFailureError,
+  sanitizeApiKey,
   type AiImagePart,
 } from './aiRouter.js';
 import {
@@ -22,6 +23,18 @@ import {
   PHASE_D_SCHEMA,
   PHASE_D_SYSTEM,
 } from './summaryPrompts.js';
+import {
+  buildExplainShortPrompt,
+  buildFlashcardsPrompt,
+  buildQuizPrompt,
+  EXPLAIN_SHORT_SYSTEM,
+  FLASHCARDS_SCHEMA,
+  FLASHCARDS_SYSTEM,
+  normalizeFlashcards,
+  normalizeQuizQuestions,
+  QUIZ_SCHEMA,
+  QUIZ_SYSTEM,
+} from './studyPrompts.js';
 import type { OutlineTopic } from '../src/utils/summaryTypes.js';
 
 export type ApiRequest = IncomingMessage & {
@@ -75,7 +88,7 @@ function sanitizeFolderName(value: string): string {
 }
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = sanitizeApiKey(process.env.GEMINI_API_KEY);
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
   return new GoogleGenAI({
     apiKey,
@@ -902,6 +915,167 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
     }
     sendJson(res, 502, {
       error: 'Si è verificato un problema temporaneo durante la generazione del riassunto. Riprova tra poco.',
+    });
+  }
+}
+
+export async function handleStudyGenerate(req: ApiRequest, res: ApiResponse): Promise<void> {
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBody(req);
+  } catch (err: unknown) {
+    const code = err instanceof Error ? err.message : '';
+    sendJson(res, code === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+      error:
+        code === 'PAYLOAD_TOO_LARGE'
+          ? 'Il contenuto inviato supera la dimensione massima consentita.'
+          : 'Richiesta JSON non valida.',
+    });
+    return;
+  }
+
+  const authUserId = await resolveAuthenticatedUserId(req, body);
+  if (!authUserId) {
+    sendJson(res, 401, { error: 'Sessione non valida: effettua nuovamente l’accesso.' });
+    return;
+  }
+
+  const rateCheck = checkSummaryRateLimit(authUserId, 'phase');
+  if (!rateCheck.allowed) {
+    sendJson(res, 429, { error: rateCheck.message });
+    return;
+  }
+
+  const mode = typeof body.mode === 'string' ? body.mode.trim() : '';
+  if (mode !== 'quiz' && mode !== 'flashcards' && mode !== 'explain_short') {
+    sendJson(res, 400, { error: 'Modalità di studio non valida.' });
+    return;
+  }
+
+  const documentName =
+    typeof body.documentName === 'string' && body.documentName.trim()
+      ? body.documentName.trim().slice(0, 200)
+      : 'Documento';
+  const sectionTitle =
+    typeof body.sectionTitle === 'string' && body.sectionTitle.trim()
+      ? body.sectionTitle.trim().slice(0, 200)
+      : undefined;
+  const sourceText =
+    typeof body.sourceText === 'string' ? body.sourceText.trim().slice(0, 14_000) : '';
+  const question = typeof body.question === 'string' ? body.question.trim().slice(0, 600) : '';
+  const count =
+    typeof body.count === 'number' && Number.isFinite(body.count)
+      ? Math.max(3, Math.min(10, Math.round(body.count)))
+      : mode === 'quiz'
+        ? 5
+        : 6;
+
+  if (!sourceText) {
+    sendJson(res, 400, {
+      error: 'Testo sorgente mancante: genera prima il riassunto o carica un documento con testo estraibile.',
+    });
+    return;
+  }
+  if (mode === 'explain_short' && !question) {
+    sendJson(res, 400, { error: 'Inserisci una domanda o un concetto da chiarire.' });
+    return;
+  }
+
+  try {
+    if (mode === 'explain_short') {
+      const aiResult = await defaultAiRouter.generate({
+        taskRole: 'explain_short',
+        systemInstruction: EXPLAIN_SHORT_SYSTEM,
+        prompt: buildExplainShortPrompt({
+          documentName,
+          sectionTitle,
+          sourceText,
+          question,
+        }),
+        jsonMode: false,
+        timeoutMs: 18_000,
+        totalBudgetMs: 36_000,
+      });
+
+      sendJson(res, 200, {
+        result: { answer: aiResult.text.trim() },
+        providerUsed: aiResult.providerLabel,
+        providerFamily: aiResult.providerFamily,
+        modelUsed: aiResult.model,
+        fallbackUsed: aiResult.fallbackUsed,
+        totalTokens: aiResult.totalTokens,
+      });
+      return;
+    }
+
+    const isQuiz = mode === 'quiz';
+    const aiResult = await defaultAiRouter.generate({
+      taskRole: isQuiz ? 'quiz' : 'flashcards',
+      systemInstruction: isQuiz ? QUIZ_SYSTEM : FLASHCARDS_SYSTEM,
+      prompt: isQuiz
+        ? buildQuizPrompt({ documentName, sectionTitle, sourceText, count })
+        : buildFlashcardsPrompt({ documentName, sectionTitle, sourceText, count }),
+      jsonMode: true,
+      geminiSchema: isQuiz ? QUIZ_SCHEMA : FLASHCARDS_SCHEMA,
+      timeoutMs: 22_000,
+      totalBudgetMs: 40_000,
+    });
+
+    const parseItems = (raw: string) =>
+      isQuiz
+        ? normalizeQuizQuestions(raw, sectionTitle)
+        : normalizeFlashcards(raw, sectionTitle);
+
+    let items: unknown[] = [];
+    try {
+      items = parseItems(aiResult.text);
+    } catch {
+      items = [];
+    }
+
+    if (items.length === 0) {
+      const repairRes = await defaultAiRouter.generate({
+        taskRole: 'fast',
+        systemInstruction: isQuiz
+          ? 'Converti il seguente testo in JSON valido {"questions":[{"question":"...","options":["...","...","...","..."],"correctIndex":0,"explanation":"...","sourceRef":"..."}]}.'
+          : 'Converti il seguente testo in JSON valido {"flashcards":[{"front":"...","back":"...","hint":"...","sourceRef":"..."}]}.',
+        prompt: aiResult.text.slice(0, 10_000),
+        jsonMode: true,
+        geminiSchema: isQuiz ? QUIZ_SCHEMA : FLASHCARDS_SCHEMA,
+        timeoutMs: 16_000,
+        totalBudgetMs: 22_000,
+      });
+      items = parseItems(repairRes.text);
+    }
+
+    if (items.length === 0) {
+      sendJson(res, 502, {
+        error: 'Il modello non ha restituito elementi validi. Riprova tra qualche istante.',
+      });
+      return;
+    }
+
+    sendJson(res, 200, {
+      result: isQuiz ? { questions: items } : { flashcards: items },
+      providerUsed: aiResult.providerLabel,
+      providerFamily: aiResult.providerFamily,
+      modelUsed: aiResult.model,
+      fallbackUsed: aiResult.fallbackUsed,
+      totalTokens: aiResult.totalTokens,
+    });
+  } catch (err: unknown) {
+    if (err instanceof ProviderFailureError) {
+      const status =
+        err.kind === 'config' ? 503 : err.kind === 'quota' || err.kind === 'rate_limit' ? 429 : 502;
+      sendJson(res, status, {
+        error: err.message,
+        code: err.kind.toUpperCase(),
+        degradedProviders: err.degradedProviders,
+      });
+      return;
+    }
+    sendJson(res, 502, {
+      error: 'Errore temporaneo durante la generazione dello strumento di studio. Riprova tra poco.',
     });
   }
 }

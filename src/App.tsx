@@ -20,6 +20,7 @@ import AccountSwitcherModal from './components/AccountSwitcherModal';
 import HomeUploadModal from './components/HomeUploadModal';
 import PdfViewer from './components/PdfViewer';
 import StartupIntro from './components/StartupIntro';
+import StudyToolsPanel from './components/StudyToolsPanel';
 import SummaryPanel from './components/SummaryPanel';
 import UpdatePasswordView from './components/UpdatePasswordView';
 import {
@@ -1962,15 +1963,27 @@ export default function App() {
                 </>
               ) : tab === 'Riassunto' ? (
                 <SummaryPanel key={current.id} userId={session.user.id} item={current} />
+              ) : tab === 'Quiz' ? (
+                <StudyToolsPanel
+                  key={`${current.id}-quiz`}
+                  userId={session.user.id}
+                  item={current}
+                  mode="quiz"
+                />
+              ) : tab === 'Flashcard' ? (
+                <StudyToolsPanel
+                  key={`${current.id}-flashcards`}
+                  userId={session.user.id}
+                  item={current}
+                  mode="flashcards"
+                />
               ) : (
-                <div className="empty">
-                  ✦
-                  <h2>{tab}</h2>
-                  <p>
-                    Funzionalità prevista per la prossima fase di sviluppo. Nessuna IA è ancora
-                    collegata.
-                  </p>
-                </div>
+                <StudyToolsPanel
+                  key={`${current.id}-explain`}
+                  userId={session.user.id}
+                  item={current}
+                  mode="explain_short"
+                />
               )}
             </>
           ) : (

@@ -6,6 +6,7 @@ import {
   classifyProviderError,
   parseRetryAfterMs,
   ProviderFailureError,
+  sanitizeApiKey,
   type ProviderTarget,
 } from './aiRouter';
 
@@ -125,9 +126,32 @@ test('buildProviderChainFromEnv honors AI_PROVIDER_ORDER, role models, and ignor
     [
       'groq:openai/gpt-oss-120b',
       'groq-oss-20b:openai/gpt-oss-20b',
-      'groq-llama:llama-3.3-70b-versatile',
+      'groq-qwen:qwen/qwen3.8-27b',
     ],
   );
+});
+
+test('sanitizeApiKey strips accidental wrapping quotes and buildProviderChainFromEnv pools comma-separated *_API_KEYS', () => {
+  assert.equal(sanitizeApiKey('  "AIzaTestKey123"  '), 'AIzaTestKey123');
+  assert.equal(sanitizeApiKey(" 'gsk_abc' "), 'gsk_abc');
+
+  const pooled = buildProviderChainFromEnv(
+    {
+      AI_PROVIDER_ORDER: 'gemini,groq,openrouter',
+      GEMINI_API_KEY: '"AIzaPrimaryKey"',
+      GEMINI_API_KEYS: 'AIzaPrimaryKey, AIzaBackupKey',
+      GROQ_API_KEYS: 'gsk_one,gsk_two',
+      OPENROUTER_API_KEY: 'or_one',
+    },
+    'long_context',
+  );
+
+  assert.equal(pooled[0].apiKey, 'AIzaPrimaryKey');
+  assert.ok(pooled.some((t) => t.id === 'gemini-primary-k2' && t.apiKey === 'AIzaBackupKey'));
+  assert.ok(pooled.some((t) => t.id === 'groq' && t.apiKey === 'gsk_one'));
+  assert.ok(pooled.some((t) => t.id === 'groq-k2' && t.apiKey === 'gsk_two'));
+  assert.ok(!pooled.some((t) => t.model === 'llama-3.3-70b-versatile'));
+  assert.ok(!pooled.some((t) => t.model === 'meta-llama/llama-3.3-70b-instruct:free'));
 });
 
 test('parseRetryAfterMs and classifyProviderError classify 429, 401, and 413 context_limit accurately', () => {
@@ -229,12 +253,12 @@ test('AiRouter reports distinct message with [model: status] diagnostics for mix
 
 test('AiRouter deprioritizes tight-TPM Groq models on dense prompts and finishes hedged Phase 1 via faster provider', async () => {
   const groqTight: ProviderTarget = {
-    id: 'groq-llama',
+    id: 'groq-qwen',
     label: 'Groq Tight',
     kind: 'openai-compat',
     apiKey: 'gsk_123',
     baseUrl: 'https://example.invalid/v1',
-    model: 'llama-3.3-70b-versatile',
+    model: 'qwen/qwen3.8-27b',
     supportsVision: false,
   };
   const openRouterLarge: ProviderTarget = {
@@ -373,4 +397,86 @@ test('AiRouter honors preferredProvider lane affinity, excludeProviders circuit 
   assert.equal(visRes.providerId, 'gemini-primary');
   assert.deepEqual(seen, ['gemini-primary']);
 });
+
+test('buildProviderChainFromEnv tailors compact profiles (explain_short/flashcards/quiz) and registers github, cloudflare, huggingface', () => {
+  const explainChain = buildProviderChainFromEnv(
+    {
+      GEMINI_API_KEY: 'gem_123',
+      GROQ_API_KEY: 'gsk_123',
+      CEREBRAS_API_KEY: 'cb_123',
+      GITHUB_MODELS_TOKEN: 'ghp_123',
+      CLOUDFLARE_ACCOUNT_ID: 'cf_acc_1',
+      CLOUDFLARE_API_TOKEN: 'cf_tok_1',
+      HF_TOKEN: 'hf_tok_1',
+    },
+    'explain_short',
+  );
+
+  assert.equal(explainChain[0].id, 'gemini-lite');
+  assert.equal(explainChain.find((t) => t.id === 'groq')?.model, 'openai/gpt-oss-20b');
+  assert.equal(explainChain.find((t) => t.id === 'cerebras')?.model, 'llama3.1-8b');
+  assert.equal(explainChain.find((t) => t.id === 'github')?.model, 'openai/gpt-4o-mini');
+  assert.ok(
+    explainChain.some(
+      (t) =>
+        t.id === 'cloudflare' &&
+        t.baseUrl === 'https://api.cloudflare.com/client/v4/accounts/cf_acc_1/ai/v1',
+    ),
+  );
+  assert.ok(
+    explainChain.some(
+      (t) => t.id === 'huggingface' && t.baseUrl === 'https://router.huggingface.co/v1',
+    ),
+  );
+
+  const quizChain = buildProviderChainFromEnv(
+    {
+      AI_PROVIDER_ORDER: 'cerebras,github',
+      CEREBRAS_API_KEY: 'cb_123',
+      GITHUB_MODELS_TOKEN: 'ghp_123',
+    },
+    'quiz',
+  );
+  assert.equal(quizChain[0].model, 'qwen-3-32b');
+  assert.equal(quizChain[1].model, 'openai/gpt-4o-mini');
+});
+
+test('DistributedCooldownStore syncs active remote cooldowns across isolates and fails open on network errors', async () => {
+  const { DistributedCooldownStore } = await import('./cooldownStore.js');
+  const futureUntil = Date.now() + 30_000;
+  const store = new DistributedCooldownStore({
+    env: {
+      UPSTASH_REDIS_REST_URL: 'https://redis.example.invalid',
+      UPSTASH_REDIS_REST_TOKEN: 'secret-token',
+    },
+    fetchImpl: (async (url: string | URL | Request) => {
+      const targetUrl = String(url);
+      if (targetUrl.includes('/mget/')) {
+        return new Response(
+          JSON.stringify({
+            result: [JSON.stringify({ failures: 2, cooldownUntil: futureUntil }), null],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ result: 'OK' }), { status: 200 });
+    }) as typeof fetch,
+  });
+
+  const calls: string[] = [];
+  const router = new AiRouter({
+    cooldownStore: store,
+    getChain: () => [MOCK_CHAIN[0], MOCK_CHAIN[1]],
+    invoker: async (target) => {
+      calls.push(target.id);
+      return `ok-${target.id}`;
+    },
+  });
+
+  // provider-a has an active remote cooldown synced via Upstash MGET, so router routes straight to provider-b
+  const res = await router.generate({ systemInstruction: 's', prompt: 'hello' });
+  assert.equal(res.providerId, 'provider-b');
+  assert.deepEqual(calls, ['provider-b']);
+});
+
 

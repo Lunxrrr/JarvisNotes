@@ -806,10 +806,6 @@
   max-width: 600px;
   margin: 0;
 }
-.shell .summary-privacy-note {
-  font-size: 12px;
-  color: var(--muted);
-}
 .shell .summary-primary-btn {
   display: inline-flex;
   align-items: center;
@@ -1102,4 +1098,169 @@
 }
 .shell.dark .summary-failed-info small {
   color: #f08080;
+}
+
+/* Study Tools (Quiz, Flashcards, Explain Short) */
+.shell .study-scope-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.shell .study-scope-field select {
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  max-width: 260px;
+}
+.shell .study-question-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.shell .study-question-head strong {
+  font-size: 15.5px;
+  line-height: 1.5;
+}
+.shell .study-question-head small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.shell .study-quiz-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.shell .study-quiz-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  font-size: 14px;
+  line-height: 1.45;
+  transition: border-color .15s, background .15s;
+}
+.shell .study-quiz-option:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+.shell .study-quiz-option span:nth-child(2) {
+  flex: 1;
+}
+.shell .study-quiz-option.correct {
+  border-color: #2f9e66;
+  background: color-mix(in srgb, #2f9e66 14%, var(--bg));
+}
+.shell .study-quiz-option.wrong {
+  border-color: #dc5b5b;
+  background: color-mix(in srgb, #dc5b5b 14%, var(--bg));
+}
+.shell .study-quiz-explanation {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 14px;
+}
+.shell .study-flashcard-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: center;
+}
+.shell .study-flashcard-card {
+  width: 100%;
+  min-height: 220px;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--side);
+  color: var(--text);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  transition: border-color .15s, transform .15s;
+}
+.shell .study-flashcard-card:hover {
+  border-color: var(--accent);
+}
+.shell .study-flashcard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.shell .study-flashcard-flip-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.shell .study-flashcard-body {
+  font-size: 16px;
+  line-height: 1.65;
+}
+.shell .study-flashcard-hint,
+.shell .study-flashcard-ref {
+  font-size: 12px;
+  color: var(--muted);
+}
+.shell .study-flashcard-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+.shell .study-explain-form {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.shell .study-explain-form input {
+  flex: 1;
+  min-width: 240px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+}
+.shell .study-quick-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.shell .study-qa-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  background: var(--side);
+}
+.shell .study-qa-header strong {
+  font-size: 15px;
+}
+.shell .study-qa-header small {
+  font-size: 12px;
+  color: var(--muted);
 }

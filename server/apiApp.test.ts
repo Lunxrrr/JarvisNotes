@@ -10,6 +10,7 @@ import {
 import healthHandler from '../api/health';
 import classifyHandler from '../api/ai/classify-upload';
 import phaseHandler from '../api/summaries/phase';
+import studyHandler from '../api/study/generate';
 
 function createMockRes() {
   const res = {
@@ -104,9 +105,13 @@ test('Vercel serverless handlers enforce HTTP methods and return valid JSON', as
   const wrongPhase = createMockRes();
   await phaseHandler(createMockReq({ method: 'GET' }), wrongPhase);
   assert.equal(wrongPhase.statusCode, 405);
+
+  const wrongStudy = createMockRes();
+  await studyHandler(createMockReq({ method: 'GET' }), wrongStudy);
+  assert.equal(wrongStudy.statusCode, 405);
 });
 
-test('Vercel phase handler rejects unauthenticated calls in local mode without userId', async () => {
+test('Vercel phase and study handlers reject unauthenticated calls in local mode without userId', async () => {
   const res = createMockRes();
   await phaseHandler(
     createMockReq({
@@ -116,6 +121,16 @@ test('Vercel phase handler rejects unauthenticated calls in local mode without u
     res,
   );
   assert.equal(res.statusCode, 401);
+
+  const studyRes = createMockRes();
+  await studyHandler(
+    createMockReq({
+      method: 'POST',
+      body: { mode: 'quiz', sourceText: 'Stack LIFO' },
+    }),
+    studyRes,
+  );
+  assert.equal(studyRes.statusCode, 401);
 });
 
 test('Vercel classify handler validates missing files after auth check', async () => {
