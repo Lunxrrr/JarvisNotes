@@ -376,7 +376,9 @@ export default function SummaryPanel({ userId, item }: SummaryPanelProps) {
                 ? 'RIASSUNTO SALVATO IN MEMORIA'
                 : generating
                   ? 'ELABORAZIONE MAP-REDUCE IN CORSO'
-                  : 'ELABORAZIONE PARZIALE'}
+                  : record?.status === 'error' && record.sections.length === 0
+                    ? 'ERRORE DI ELABORAZIONE'
+                    : 'ELABORAZIONE PARZIALE'}
             </span>
             <h2>{record?.title || item.name}</h2>
             <div className="summary-meta-row">

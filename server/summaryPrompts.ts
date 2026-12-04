@@ -1,5 +1,5 @@
 import { Type } from '@google/genai';
-import type { DocumentOutline, OutlineTopic } from '../src/utils/summaryTypes';
+import type { DocumentOutline, OutlineTopic } from '../src/utils/summaryTypes.js';
 
 function sanitizeJsonControlChars(input: string): string {
   // Replace unescaped literal newlines/tabs inside JSON strings and strip trailing commas

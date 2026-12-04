@@ -279,21 +279,75 @@ async function defaultCallSummaryPhaseApi<T>(
     }
   }
 
-  const res = await fetch('/api/summaries/phase', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
+  let safePayload = payload;
+  let serialized = JSON.stringify(safePayload);
+  // Keep request well below Vercel's 4.5 MB serverless function body limit
+  if (serialized.length > 3_400_000 && Array.isArray(safePayload.images)) {
+    const firstImageOnly = safePayload.images.slice(0, 1);
+    safePayload = { ...safePayload, images: firstImageOnly };
+    serialized = JSON.stringify(safePayload);
+    if (serialized.length > 3_400_000) {
+      safePayload = { ...safePayload, images: [] };
+      serialized = JSON.stringify(safePayload);
+    }
+  }
 
-  const data = (await res.json().catch(() => ({}))) as Partial<PhaseApiResponse<T>> & {
-    error?: string;
-    code?: string;
-  };
-  if (!res.ok) {
+  let res: Response;
+  try {
+    res = await fetch('/api/summaries/phase', {
+      method: 'POST',
+      headers,
+      body: serialized,
+    });
+  } catch (networkErr: unknown) {
+    const detail =
+      networkErr instanceof Error && networkErr.message
+        ? ` (${networkErr.message})`
+        : '';
     throw new SummaryApiError(
-      data.error || 'Errore durante l’elaborazione del riassunto.',
+      `Connessione al servizio di riepilogo non riuscita${detail}. Verifica la rete e riprova.`,
+      0,
+      'NETWORK_ERROR',
+    );
+  }
+
+  const rawText = await res.text().catch(() => '');
+  let data: Partial<PhaseApiResponse<T>> & { error?: string; code?: string } = {};
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object') {
+        data = parsed as Partial<PhaseApiResponse<T>> & { error?: string; code?: string };
+      }
+    } catch {
+      // Non-JSON response (e.g., Vercel HTML/text 500/504/413)
+    }
+  }
+
+  if (!res.ok) {
+    const fallbackByStatus =
+      res.status === 404
+        ? 'Endpoint /api/summaries/phase non trovato sul server (HTTP 404).'
+        : res.status === 413
+          ? 'Il blocco inviato supera il limite consentito dal server (HTTP 413).'
+          : res.status === 504
+            ? 'Tempo limite del server scaduto durante l’elaborazione (HTTP 504). Riprova: i blocchi salvati restano intatti.'
+            : rawText.trim()
+              ? `Errore del server (HTTP ${res.status}): ${rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180)}`
+              : `Errore durante l’elaborazione del riassunto (HTTP ${res.status}).`;
+
+    throw new SummaryApiError(
+      data.error || fallbackByStatus,
       res.status,
       data.code,
+    );
+  }
+
+  if (!data || !('result' in data)) {
+    throw new SummaryApiError(
+      'Risposta non valida ricevuta dal servizio di riepilogo.',
+      res.status,
+      'INVALID_API_RESPONSE',
     );
   }
   return data as PhaseApiResponse<T>;

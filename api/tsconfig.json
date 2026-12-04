@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "lib": ["ES2022"],
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "isolatedModules": true,
+    "strict": false,
+    "noEmit": true
+  },
+  "include": [
+    "./**/*.ts",
+    "../server/handlers.ts",
+    "../server/aiRouter.ts",
+    "../server/summaryPrompts.ts"
+  ]
+}

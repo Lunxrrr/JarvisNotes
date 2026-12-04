@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import type { AiTaskRole } from '../src/utils/summaryTypes';
+import type { AiTaskRole } from '../src/utils/summaryTypes.js';
 
 export type ProviderKind = 'gemini' | 'openai-compat';
 
@@ -27,6 +27,7 @@ export type AiCallRequest = {
   jsonMode?: boolean;
   geminiSchema?: Record<string, unknown>;
   timeoutMs?: number;
+  totalBudgetMs?: number;
   taskRole?: AiTaskRole;
 };
 
@@ -253,6 +254,17 @@ export function buildProviderChainFromEnv(
             supportsVision: true,
           });
         }
+      }
+      const seenGeminiModels = new Set(targets.filter((t) => t.kind === 'gemini').map((t) => t.model));
+      if (!seenGeminiModels.has('gemini-2.5-flash')) {
+        targets.push({
+          id: 'gemini-flash-std',
+          label: 'Google Gemini Flash',
+          kind: 'gemini',
+          apiKey: env.GEMINI_API_KEY.trim(),
+          model: 'gemini-2.5-flash',
+          supportsVision: true,
+        });
       }
       continue;
     }
@@ -613,6 +625,7 @@ export class AiRouter {
     }
 
     const primaryId = chain[0].id;
+    const deadline = Date.now() + (request.totalBudgetMs ?? 48_000);
     let sawConfigError = false;
     let sawQuotaOrRate = false;
     let sawContextLimit = false;
@@ -621,6 +634,7 @@ export class AiRouter {
     let fallbacks = 0;
 
     for (let targetIdx = 0; targetIdx < candidates.length; targetIdx++) {
+      if (Date.now() + 3500 > deadline) break;
       const target = candidates[targetIdx];
       if (targetIdx > 0) fallbacks++;
 
@@ -628,11 +642,22 @@ export class AiRouter {
       const maxAttempts = 2;
 
       while (attempts < maxAttempts) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs < 3500) break;
+
         attempts++;
         if (attempts > 1) retries++;
 
+        const effectiveTimeoutMs = Math.max(
+          3000,
+          Math.min(request.timeoutMs ?? 45_000, remainingMs - 1000),
+        );
+
         try {
-          const rawOut = await this.invoker(target, request);
+          const rawOut = await this.invoker(target, {
+            ...request,
+            timeoutMs: effectiveTimeoutMs,
+          });
           const normalized: RawInvokeOutput =
             typeof rawOut === 'string'
               ? { text: rawOut, tokensInput: 0, tokensOutput: 0, totalTokens: 0 }

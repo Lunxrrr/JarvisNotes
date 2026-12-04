@@ -107,7 +107,8 @@ test('buildProviderChainFromEnv honors AI_PROVIDER_ORDER, role models, and ignor
   );
   assert.equal(fastChain[0].model, 'gemini-3.1-flash-lite');
   assert.equal(fastChain[1].model, 'gemini-4-hydrogen');
-  assert.equal(fastChain[2].model, 'llama-3.1-8b-instant');
+  assert.equal(fastChain[2].model, 'gemini-2.5-flash');
+  assert.equal(fastChain[3].model, 'llama-3.1-8b-instant');
 
   const capableChain = buildProviderChainFromEnv(
     {

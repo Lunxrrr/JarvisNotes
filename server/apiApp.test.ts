@@ -130,3 +130,19 @@ test('Vercel classify handler validates missing files after auth check', async (
   // 401 if Supabase configured in test env, 400 if local mode
   assert.ok(res.statusCode === 400 || res.statusCode === 401);
 });
+
+test('readJsonBody handles Buffer body and readableEnded streams safely', async () => {
+  const { readJsonBody } = await import('./handlers.js');
+  const bufReq = createMockReq({
+    method: 'POST',
+    body: Buffer.from(JSON.stringify({ phase: 'analyze', ok: true }), 'utf-8'),
+  });
+  const parsed = await readJsonBody(bufReq);
+  assert.equal(parsed.phase, 'analyze');
+  assert.equal(parsed.ok, true);
+
+  const endedReq = createMockReq({ method: 'POST' });
+  endedReq.readableEnded = true;
+  const empty = await readJsonBody(endedReq);
+  assert.deepEqual(empty, {});
+});
