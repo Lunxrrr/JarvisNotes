@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractJsonObject, normalizeOutline } from './summaryPrompts';
+import { extractJsonObject, normalizeOutline, parsePhaseBOutput } from './summaryPrompts';
 
 test('extractJsonObject parses fenced JSON blocks and leading/trailing prose', () => {
   const fenced = 'Ecco il risultato:\n```json\n{"lessonTitle": "Reti Neurali", "macroTopics": []}\n```\nFine.';
@@ -47,5 +47,31 @@ try {
   assert.equal(typeof parsed.content, 'string');
   assert.match(String(parsed.content), /catch \(IOException e\)/);
   assert.deepEqual(parsed.sourceRefs, ['Slide 14']);
+});
+
+test('parsePhaseBOutput parses delimited <REFS>/<CONTENT> with Java Stack<T> code and handles truncated closing tags', () => {
+  const raw = `<think>ragionamento interno</think>
+<REFS>Slide 41-44</REFS>
+<CONTENT>
+### Implementazione Stack<T>
+\`\`\`java
+public class Stack<T> {
+  private Node<T> top;
+  public void push(T item) {
+    if (item == null) throw new IllegalArgumentException("null");
+  }
+}
+\`\`\`
+</CONTENT>`;
+  const parsed = parsePhaseBOutput(raw, ['Slide 41']);
+  assert.deepEqual(parsed.sourceRefs, ['Slide 41-44']);
+  assert.match(parsed.content, /public class Stack<T>/);
+  assert.ok(!parsed.content.includes('<think>'));
+
+  // Partial truncation without </CONTENT>
+  const truncated = `<REFS>Slide 45-48</REFS>\n<CONTENT>\n### Pop & Peek\nControlla isEmpty() prima.`;
+  const parsedTrunc = parsePhaseBOutput(truncated, ['Slide 45']);
+  assert.deepEqual(parsedTrunc.sourceRefs, ['Slide 45-48']);
+  assert.match(parsedTrunc.content, /Pop & Peek/);
 });
 

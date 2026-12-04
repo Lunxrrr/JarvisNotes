@@ -171,67 +171,135 @@ export async function extractFullDocumentForSummary(
     try {
       const doc = await loadingTask.promise;
       const totalPages = Math.min(doc.numPages, 160);
-      const segments: ExtractedSegment[] = [];
-      let visualCount = 0;
+      const rawPages: Array<{
+        pageNum: number;
+        pageText: string;
+        hasLowText: boolean;
+        hasCode: boolean;
+        firstLine?: string;
+      }> = [];
 
-      for (let i = 1; i <= totalPages; i++) {
-        const page = await doc.getPage(i);
-        const content = await page.getTextContent();
-        const lines: string[] = [];
-        let currentLine = '';
-        let lastY: number | null = null;
+      // Parse PDF text pages in parallel batches of 8 to cut client extraction latency
+      const batchSize = 8;
+      for (let start = 1; start <= totalPages; start += batchSize) {
+        const end = Math.min(totalPages, start + batchSize - 1);
+        const batchNums = Array.from({ length: end - start + 1 }, (_, k) => start + k);
+        const batchResults = await Promise.all(
+          batchNums.map(async (pageNum) => {
+            const page = await doc.getPage(pageNum);
+            const content = await page.getTextContent();
+            type PositionedItem = { str: string; x: number; yBucket: number };
+            const items: PositionedItem[] = [];
 
-        for (const item of content.items) {
-          if (!('str' in item)) continue;
-          const str = item.str;
-          const y = Array.isArray(item.transform) ? Number(item.transform[5]) : null;
-          if (lastY !== null && y !== null && Math.abs(y - lastY) > 3) {
+            for (const item of content.items) {
+              if (!('str' in item) || !item.str) continue;
+              const tx = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
+              const x = Number(tx[4]) || 0;
+              const y = Number(tx[5]) || 0;
+              items.push({ str: item.str, x, yBucket: Math.round(y / 3.5) });
+            }
+
+            // PDF coordinates start bottom-left: higher yBucket = higher on slide, then left-to-right x
+            items.sort((a, b) => b.yBucket - a.yBucket || a.x - b.x);
+
+            const lines: string[] = [];
+            let currentY: number | null = null;
+            let currentLine = '';
+            let lastEndX = 0;
+
+            for (const it of items) {
+              if (currentY !== null && Math.abs(it.yBucket - currentY) > 1) {
+                if (currentLine.trim()) lines.push(currentLine.trimEnd());
+                currentLine = it.str;
+                currentY = it.yBucket;
+                lastEndX = it.x + it.str.length * 4;
+              } else {
+                if (!currentLine) {
+                  currentLine = it.str;
+                } else {
+                  const gap = it.x - lastEndX;
+                  const needsSpace =
+                    gap > 2 && !currentLine.endsWith(' ') && !it.str.startsWith(' ');
+                  currentLine += needsSpace ? ` ${it.str}` : it.str;
+                }
+                currentY = it.yBucket;
+                lastEndX = Math.max(lastEndX, it.x + it.str.length * 4);
+              }
+            }
             if (currentLine.trim()) lines.push(currentLine.trimEnd());
-            currentLine = str;
-          } else {
-            currentLine += currentLine && str && !currentLine.endsWith(' ') && !str.startsWith(' ') ? ` ${str}` : str;
-          }
-          if ('hasEOL' in item && item.hasEOL) {
-            if (currentLine.trim()) lines.push(currentLine.trimEnd());
-            currentLine = '';
-            lastY = null;
-          } else if (y !== null) {
-            lastY = y;
-          }
-        }
-        if (currentLine.trim()) lines.push(currentLine.trimEnd());
 
-        const pageText = lines.join('\n').trim();
-        const hasLowText = pageText.replace(/\s+/g, '').length < 30;
-        let imageBase64: string | undefined;
-        let imageMimeType: string | undefined;
-        if (hasLowText && visualCount < 10) {
-          imageBase64 = await renderPdfPageAsJpegBase64(page);
-          if (imageBase64) {
-            imageMimeType = 'image/jpeg';
-            visualCount++;
-          }
-        }
-
-        const firstLine = lines.find((l) => l.trim().length > 0)?.trim().slice(0, 90);
-        segments.push({
-          index: i - 1,
-          label: `Pagina ${i}`,
-          pageOrSlide: i,
-          title: firstLine,
-          text: pageText,
-          hasLowText,
-          hasCode: looksLikeCode(pageText),
-          imageBase64,
-          imageMimeType,
-        });
+            const pageText = lines.join('\n').trim();
+            const hasLowText = pageText.replace(/\s+/g, '').length < 30;
+            const firstLine = lines.find((l) => l.trim().length > 0)?.trim().slice(0, 90);
+            return {
+              pageNum,
+              pageText,
+              hasLowText,
+              hasCode: looksLikeCode(pageText),
+              firstLine,
+            };
+          }),
+        );
+        rawPages.push(...batchResults);
       }
+
+      rawPages.sort((a, b) => a.pageNum - b.pageNum);
+
+      // Prioritize up to 8 low-text pages adjacent to code/dense slides (or evenly distributed)
+      // instead of burning the budget on the first 10 slides of the deck
+      const lowTextIndices = rawPages
+        .map((p, idx) => ({ p, idx }))
+        .filter((entry) => entry.p.hasLowText);
+      const selectedVisualIndices = new Set<number>();
+
+      if (lowTextIndices.length <= 8) {
+        for (const e of lowTextIndices) selectedVisualIndices.add(e.idx);
+      } else {
+        for (const e of lowTextIndices) {
+          const prevHasCode = e.idx > 0 && rawPages[e.idx - 1].hasCode;
+          const nextHasCode = e.idx + 1 < rawPages.length && rawPages[e.idx + 1].hasCode;
+          if (prevHasCode || nextHasCode) {
+            selectedVisualIndices.add(e.idx);
+            if (selectedVisualIndices.size >= 8) break;
+          }
+        }
+        const stride = lowTextIndices.length / 8;
+        for (let k = 0; selectedVisualIndices.size < 8 && k < lowTextIndices.length; k++) {
+          const pickIdx = Math.min(lowTextIndices.length - 1, Math.floor(k * stride));
+          selectedVisualIndices.add(lowTextIndices[pickIdx].idx);
+        }
+      }
+
+      const renderedMap = new Map<number, string>();
+      if (selectedVisualIndices.size > 0) {
+        const visualTargets = Array.from(selectedVisualIndices).map((idx) => rawPages[idx].pageNum);
+        for (const pageNum of visualTargets) {
+          const page = await doc.getPage(pageNum);
+          const img = await renderPdfPageAsJpegBase64(page);
+          if (img) renderedMap.set(pageNum, img);
+        }
+      }
+
+      const segments: ExtractedSegment[] = rawPages.map((p, idx) => {
+        const img = renderedMap.get(p.pageNum);
+        return {
+          index: idx,
+          label: `Pagina ${p.pageNum}`,
+          pageOrSlide: p.pageNum,
+          title: p.firstLine,
+          text: p.pageText,
+          hasLowText: p.hasLowText,
+          hasCode: p.hasCode,
+          imageBase64: img,
+          imageMimeType: img ? 'image/jpeg' : undefined,
+        };
+      });
 
       return {
         kind: 'pdf',
         totalUnits: doc.numPages,
         segments,
-        hasVisualFallback: visualCount > 0,
+        hasVisualFallback: renderedMap.size > 0,
       };
     } finally {
       await loadingTask.destroy();

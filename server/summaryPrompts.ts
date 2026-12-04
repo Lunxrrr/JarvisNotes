@@ -200,16 +200,16 @@ export function normalizeOutline(
 export const PHASE_B_SYSTEM =
   'Sei un docente universitario di informatica e materie accademiche. Devi elaborare un singolo blocco di slide/pagine in italiano per uno studio universitario approfondito.\n' +
   'Istruzioni obbligatorie per ogni blocco:\n' +
-  '- Analizza attentamente il contenuto delle slide o pagine fornite e crea una spiegazione approfondita, organizzata per argomenti usando intestazioni "### Titolo sottoargomento" ed elenchi "- ..." dove utile.\n' +
-  '- NON produrre una sintesi superficiale o telegrafica.\n' +
-  '- Mantieni tutte le definizioni, le distinzioni, le regole, le formule e gli esempi importanti presenti nel blocco.\n' +
-  '- Per documenti tecnici/informatici (es. programmazione Java): mantieni INTATTI i nomi esatti di classi, interfacce, metodi, eccezioni e variabili (es. Throwable, RuntimeException, AutoCloseable, try/catch/finally, throw/throws) e conserva la sintassi originale dentro blocchi ```java ... ```.\n' +
-  '- Se sono presenti esempi di codice, spiegali passo dopo passo senza eliminare condizioni o dettagli che ne cambiano il significato e senza inventare comportamenti non supportati dal documento.\n' +
-  '- Mantieni le differenze tra definizioni e casi particolari (es. checked vs unchecked, throw vs throws, ordine dei catch, comportamento di finally con return).\n' +
-  '- Indica sempre i riferimenti alle slide o pagine da cui provengono i concetti (es. [Slide 12], [Pagina 4]).\n' +
-  '- NON sostituire il contenuto del documento con spiegazioni generiche esterne.\n' +
-  '- Se un passaggio o un esempio è incompleto o ambiguo, segnalalo chiaramente con "[Passaggio incompleto o ambiguo nel documento: ...]" invece di inventare una soluzione.\n' +
-  'Restituisci ESCLUSIVAMENTE JSON valido con chiavi: content (markdown pulito della sezione) e sourceRefs (array di stringhe es. "Slide 12-18").';
+  '- Usa intestazioni "### Titolo sottoargomento" ed elenchi "- ..." dove utile.\n' +
+  '- NON produrre una sintesi superficiale o telegrafica: mantieni definizioni, distinzioni, regole, formule ed esempi.\n' +
+  '- Per codice/tecnico (es. Java): mantieni INTATTI i nomi esatti di classi, interfacce, generici (es. Stack<T>, Throwable, AutoCloseable) e metodi dentro blocchi ```java ... ```, spiegandoli passo dopo passo senza inventare comportamenti assenti nel documento.\n' +
+  '- Indica sempre i riferimenti alle slide/pagine (es. [Slide 12], [Pagina 4]).\n' +
+  '- Se un passaggio o diagramma è incompleto/ambiguo, segnalalo con "[Passaggio incompleto o ambiguo nel documento: ...]".\n' +
+  'FORMATO OBBLIGATORIO DI RISPOSTA (NON usare JSON):\n' +
+  '<REFS>Slide X-Y</REFS>\n' +
+  '<CONTENT>\n' +
+  '### ...\n' +
+  '</CONTENT>';
 
 export const PHASE_B_SCHEMA = {
   type: Type.OBJECT,
@@ -219,6 +219,62 @@ export const PHASE_B_SCHEMA = {
   },
   required: ['content', 'sourceRefs'],
 };
+
+export function parsePhaseBOutput(
+  raw: string,
+  fallbackRefs: string[] = [],
+): { content: string; sourceRefs: string[] } {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (!withoutThink) {
+    return { content: '', sourceRefs: fallbackRefs };
+  }
+
+  let sourceRefs = fallbackRefs;
+  const refsMatch = withoutThink.match(/<REFS>([\s\S]*?)<\/REFS>/i);
+  if (refsMatch) {
+    const parsedRefs = refsMatch[1]
+      .split(/[,;\n]+/)
+      .map((r) => r.trim())
+      .filter(Boolean);
+    if (parsedRefs.length > 0) {
+      sourceRefs = parsedRefs;
+    }
+  }
+
+  // Extract delimited <CONTENT>...</CONTENT> (tolerate missing closing tag on partial truncation)
+  const contentMatch = withoutThink.match(/<CONTENT>\s*([\s\S]*?)(?:<\/CONTENT>|$)/i);
+  if (contentMatch) {
+    const extracted = contentMatch[1].replace(/<\/?CONTENT>/gi, '').trim();
+    if (extracted.length > 0) {
+      return { content: extracted, sourceRefs };
+    }
+  }
+
+  // Fallback compatibility if a model still emitted JSON
+  if (withoutThink.startsWith('{') || /^```json/i.test(withoutThink)) {
+    try {
+      const parsed = extractJsonObject(withoutThink);
+      const jsonContent = typeof parsed.content === 'string' ? parsed.content.trim() : '';
+      if (Array.isArray(parsed.sourceRefs)) {
+        const cleanedRefs = parsed.sourceRefs.filter(
+          (r): r is string => typeof r === 'string' && r.trim().length > 0,
+        );
+        if (cleanedRefs.length > 0) sourceRefs = cleanedRefs;
+      }
+      if (jsonContent) {
+        return { content: jsonContent, sourceRefs };
+      }
+    } catch {
+      // Fall through to cleaned plain Markdown
+    }
+  }
+
+  const plain = withoutThink
+    .replace(/<REFS>[\s\S]*?<\/REFS>/gi, '')
+    .replace(/<\/?CONTENT>/gi, '')
+    .trim();
+  return { content: plain, sourceRefs };
+}
 
 export function buildPhaseBPrompt(params: {
   lessonTitle: string;
@@ -249,7 +305,7 @@ export function buildPhaseBPrompt(params: {
       : '') +
     (contextLines.length > 0 ? `\n${contextLines.join('\n\n')}\n` : '') +
     `\nBLOCCO PRINCIPALE DA ELABORARE (${params.rangeLabel}):\n${params.blockText}\n\n` +
-    'Restituisci JSON valido con "content" (spiegazione universitaria completa basata sul blocco fornito, con eventuali blocchi di codice spiegati passo passo) e "sourceRefs".'
+    'Rispondi ESCLUSIVAMENTE con <REFS>...</REFS> e <CONTENT>...</CONTENT> in Markdown pulito (senza JSON).'
   );
 }
 

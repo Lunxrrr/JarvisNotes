@@ -27,7 +27,7 @@ export type AdaptiveConcurrencyOptions = {
 export async function runConcurrentQueue<T, R>(
   initialItems: T[],
   concurrencyOrOptions: number | AdaptiveConcurrencyOptions,
-  worker: (item: T, control: QueueControl<T>) => Promise<R>,
+  worker: (item: T, control: QueueControl<T>, workerSlot: number) => Promise<R>,
 ): Promise<ConcurrentQueueResult<T, R>> {
   const opts: AdaptiveConcurrencyOptions =
     typeof concurrencyOrOptions === 'number'
@@ -101,7 +101,7 @@ export async function runConcurrentQueue<T, R>(
 
       activeWorkers += 1;
       try {
-        const result = await worker(next, control);
+        const result = await worker(next, control, workerSlot);
         completed.push({ item: next, result });
       } catch (err: unknown) {
         failed.push({ item: next, error: err });

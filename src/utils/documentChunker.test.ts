@@ -139,3 +139,36 @@ test('stripRepetitiveSlideBoilerplate removes repeated headers/footers and page 
   assert.ok(estimateTokenCount(cleaned.segments[0].text) > 10);
   assert.ok(estimateTextOverlapRatio('Try catch finally Java', 'Finally try block') > 0);
 });
+
+test('buildSemanticMapChunks enforces strict code hard cap on 8-slide Java Stack<T> example and preserves continuity hint', () => {
+  const segments: ExtractedSegment[] = Array.from({ length: 8 }, (_, i) => ({
+    index: i,
+    label: `Slide ${i + 1}`,
+    pageOrSlide: i + 1,
+    title: `Stack in Java (${i + 1}/8)`,
+    text:
+      (i === 0
+        ? 'public class Stack<T> {\n  private Node<T> top;\n'
+        : `public void step${i}(T val) {\n  if (val == null) throw new RuntimeException();\n`) +
+      '  // ' +
+      'code '.repeat(140),
+    hasCode: true,
+  }));
+
+  const outline: OutlineTopic[] = [
+    {
+      id: 'stack',
+      title: 'Implementazione Stack in Java',
+      subtopics: ['push', 'pop', 'peek'],
+      sourceRefs: ['Slide 1-8'],
+      keyElements: ['Stack<T>'],
+    },
+  ];
+
+  const chunks = buildSemanticMapChunks(segments, outline);
+  assert.ok(chunks.length >= 2, `Expected 8-slide Stack to split safely, got ${chunks.length} chunk`);
+  assert.ok(chunks.every((c) => c.slideNumbers.length <= 5));
+  assert.ok(chunks[1].prevContext?.includes('Continua codice'));
+  const covered = new Set(chunks.flatMap((c) => c.slideNumbers));
+  assert.equal(covered.size, 8);
+});

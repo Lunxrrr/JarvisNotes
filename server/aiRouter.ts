@@ -29,16 +29,27 @@ export type AiCallRequest = {
   timeoutMs?: number;
   totalBudgetMs?: number;
   hedgedAfterMs?: number;
+  preferredProvider?: string;
+  excludeProviders?: string[];
+  requireVision?: boolean;
   taskRole?: AiTaskRole;
+};
+
+export type DegradedProviderInfo = {
+  family: string;
+  kind: ProviderErrorKind;
+  cooldownMs: number;
 };
 
 export type AiCallResult = {
   text: string;
   providerId: string;
+  providerFamily: string;
   providerLabel: string;
   model: string;
   fallbackUsed: boolean;
   fallbackNotice?: string;
+  degradedProviders?: DegradedProviderInfo[];
   tokensInput: number;
   tokensOutput: number;
   totalTokens: number;
@@ -57,18 +68,21 @@ export class ProviderFailureError extends Error {
   readonly kind: ProviderErrorKind;
   readonly status?: number;
   readonly retryAfterMs?: number;
+  readonly degradedProviders?: DegradedProviderInfo[];
 
   constructor(
     message: string,
     kind: ProviderErrorKind,
     status?: number,
     retryAfterMs?: number,
+    degradedProviders?: DegradedProviderInfo[],
   ) {
     super(message);
     this.name = 'ProviderFailureError';
     this.kind = kind;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.degradedProviders = degradedProviders;
   }
 }
 
@@ -223,6 +237,22 @@ export function getProviderFamily(id: string): string {
     if (id === family || id.startsWith(`${family}-`)) return family;
   }
   return id;
+}
+
+export function getActiveProviderFamiliesFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const chain = buildProviderChainFromEnv(env, 'long_context');
+  const seen = new Set<string>();
+  const families: string[] = [];
+  for (const t of chain) {
+    const fam = getProviderFamily(t.id);
+    if (!seen.has(fam)) {
+      seen.add(fam);
+      families.push(fam);
+    }
+  }
+  return families;
 }
 
 export function buildProviderChainFromEnv(
@@ -696,7 +726,11 @@ export class AiRouter {
     return Object.fromEntries(this.health.entries());
   }
 
-  private orderCandidates(candidates: ProviderTarget[], estimatedTokens: number): ProviderTarget[] {
+  private orderCandidates(
+    candidates: ProviderTarget[],
+    estimatedTokens: number,
+    preferredProvider?: string,
+  ): ProviderTarget[] {
     // 1. Prioritize targets whose free-tier TPM budget comfortably covers this payload
     const tpmFitting = candidates.filter(
       (t) => getTargetTokenLimits(t).safeTpmTokens >= estimatedTokens,
@@ -706,15 +740,17 @@ export class AiRouter {
     );
     const pool = tpmFitting.length > 0 ? [...tpmFitting, ...tpmTight] : [...candidates];
 
-    // 2. Keep pristine order when no health/latency signal differentiates targets;
-    //    demote targets with recent failures or severe slowness (> 12s EWMA)
+    // 2. Factor health/latency penalty + optional worker lane affinity (preferredProvider)
     return pool
       .map((target, idx) => {
         const h = this.getHealth(target.id);
         const total = h.successCount + h.failureCount;
         const failureRatio = total > 0 ? h.failureCount / total : 0;
         const latencyPenalty = h.avgLatencyMs > 12_000 ? 2 : h.avgLatencyMs > 6_000 ? 0.5 : 0;
-        const penalty = failureRatio * 5 + latencyPenalty;
+        const matchesPreferred =
+          preferredProvider && getProviderFamily(target.id) === preferredProvider;
+        const affinityBoost = matchesPreferred && failureRatio === 0 ? -0.25 : 0;
+        const penalty = failureRatio * 5 + latencyPenalty + affinityBoost;
         return { target, idx, penalty };
       })
       .sort((a, b) => a.penalty - b.penalty || a.idx - b.idx)
@@ -732,11 +768,30 @@ export class AiRouter {
     }
 
     const now = Date.now();
-    const readyTargets = chain.filter((t) => this.getCooldown(t.id).cooldownUntil <= now);
+    const excludeSet = new Set(request.excludeProviders ?? []);
+    const visionFilteredChain =
+      request.requireVision && request.images && request.images.length > 0
+        ? chain.filter((t) => t.supportsVision)
+        : chain;
+
+    if (visionFilteredChain.length === 0) {
+      throw new ProviderFailureError(
+        'Nessun provider vision disponibile per leggere questa slide grafica.',
+        'config',
+      );
+    }
+
+    const nonExcluded =
+      excludeSet.size > 0
+        ? visionFilteredChain.filter((t) => !excludeSet.has(getProviderFamily(t.id)))
+        : visionFilteredChain;
+    const eligibleChain = nonExcluded.length > 0 ? nonExcluded : visionFilteredChain;
+
+    const readyTargets = eligibleChain.filter((t) => this.getCooldown(t.id).cooldownUntil <= now);
     const activeCandidates =
       readyTargets.length > 0
         ? readyTargets
-        : chain.filter((t) => !this.getCooldown(t.id).disabledReason);
+        : eligibleChain.filter((t) => !this.getCooldown(t.id).disabledReason);
 
     if (activeCandidates.length === 0) {
       throw new ProviderFailureError(
@@ -757,7 +812,11 @@ export class AiRouter {
       );
     }
 
-    const candidates = this.orderCandidates(contextCapable, estimatedTokens);
+    const candidates = this.orderCandidates(
+      contextCapable,
+      estimatedTokens,
+      request.preferredProvider,
+    );
 
     const primaryId = chain[0].id;
     const deadline = Date.now() + (request.totalBudgetMs ?? 48_000);
@@ -767,6 +826,22 @@ export class AiRouter {
     let sawContextLimit = false;
     let lastError: ProviderFailureError | null = null;
     const diagnostics: string[] = [];
+    const degradedMap = new Map<string, DegradedProviderInfo>();
+    const noteDegraded = (target: ProviderTarget, failure: ProviderFailureError) => {
+      if (failure.kind === 'context_limit') return;
+      const family = getProviderFamily(target.id);
+      const cooldownMs =
+        failure.kind === 'config'
+          ? 600_000
+          : failure.retryAfterMs && failure.retryAfterMs > 0
+            ? failure.retryAfterMs
+            : failure.kind === 'quota'
+              ? 60_000
+              : failure.kind === 'rate_limit'
+                ? 8_000
+                : 15_000;
+      degradedMap.set(family, { family, kind: failure.kind, cooldownMs });
+    };
     let retries = 0;
     let fallbacks = 0;
 
@@ -793,16 +868,22 @@ export class AiRouter {
         if (hedgeOutcome.winner) {
           const { target: winTarget, out, latencyMs, hedgedFallback } = hedgeOutcome.winner;
           this.recordSuccess(winTarget.id, latencyMs);
+          for (const hf of hedgeOutcome.failures) {
+            noteDegraded(hf.target, hf.err);
+            this.recordFailure(hf.target.id, hf.err);
+          }
           const fallbackUsed = winTarget.id !== primaryId || hedgedFallback;
           return {
             text: out.text,
             providerId: winTarget.id,
+            providerFamily: getProviderFamily(winTarget.id),
             providerLabel: winTarget.label,
             model: winTarget.model,
             fallbackUsed,
             fallbackNotice: fallbackUsed
               ? `Elaborazione proseguita automaticamente con un modello alternativo (${winTarget.label} · ${winTarget.model}).`
               : undefined,
+            degradedProviders: Array.from(degradedMap.values()),
             tokensInput: out.tokensInput,
             tokensOutput: out.tokensOutput,
             totalTokens: out.totalTokens,
@@ -814,6 +895,7 @@ export class AiRouter {
         for (const hf of hedgeOutcome.failures) {
           lastError = hf.err;
           diagnostics.push(`${hf.target.model}: ${hf.err.status ?? hf.err.kind}`);
+          noteDegraded(hf.target, hf.err);
           if (hf.err.kind === 'quota' || hf.err.kind === 'rate_limit') sawQuotaOrRate = true;
           else if (hf.err.kind === 'config') {
             sawConfigError = true;
@@ -868,12 +950,14 @@ export class AiRouter {
           return {
             text: normalized.text,
             providerId: target.id,
+            providerFamily: getProviderFamily(target.id),
             providerLabel: target.label,
             model: target.model,
             fallbackUsed,
             fallbackNotice: fallbackUsed
               ? `Elaborazione proseguita automaticamente con un modello alternativo (${target.label} · ${target.model}).`
               : undefined,
+            degradedProviders: Array.from(degradedMap.values()),
             tokensInput: normalized.tokensInput,
             tokensOutput: normalized.tokensOutput,
             totalTokens: normalized.totalTokens,
@@ -889,6 +973,7 @@ export class AiRouter {
                   'transient',
                 );
           lastError = failure;
+          noteDegraded(target, failure);
           const cleanDetail = sanitizeLogMessage(failure.message);
           console.warn(
             `[AiRouter] role=${role} provider=${target.id} model=${target.model} attempt=${attempts} kind=${failure.kind} status=${failure.status ?? 'n/a'} msg=${cleanDetail}`,
@@ -900,7 +985,6 @@ export class AiRouter {
           if (failure.kind === 'context_limit') {
             sawContextLimit = true;
             sawNonQuotaFailure = true;
-            // Don't burn retries on oversized prompt; caller will split block or fall back to larger-context model
             break;
           }
 
@@ -911,9 +995,10 @@ export class AiRouter {
             break;
           }
 
+          const hasMoreCandidates = targetIdx < candidates.length - 1;
+
           if (failure.kind === 'quota' || failure.kind === 'rate_limit') {
             sawQuotaOrRate = true;
-            const hasMoreCandidates = targetIdx < candidates.length - 1;
             if (
               !hasMoreCandidates &&
               attempts < maxAttempts &&
@@ -929,7 +1014,7 @@ export class AiRouter {
           }
 
           sawNonQuotaFailure = true;
-          if (failure.status === 404 || failure.status === 400) {
+          if (failure.status === 404 || failure.status === 400 || (failure.status === 504 && hasMoreCandidates)) {
             this.recordFailure(target.id, failure);
             break;
           }
@@ -945,35 +1030,50 @@ export class AiRouter {
     }
 
     const detailSuffix = diagnostics.length > 0 ? ` [${diagnostics.join(' | ')}]` : '';
+    const degradedList = Array.from(degradedMap.values());
 
     if (sawContextLimit && (!sawQuotaOrRate || lastError?.kind === 'context_limit')) {
       throw new ProviderFailureError(
         `Il blocco supera la finestra di contesto del modello e verrà suddiviso automaticamente.${detailSuffix}`,
         'context_limit',
         413,
+        undefined,
+        degradedList,
       );
     }
     if (sawConfigError && !sawQuotaOrRate && lastError?.kind === 'config') {
       throw new ProviderFailureError(
         `Configurazione API non valida o chiave mancante. Controlla le chiavi server dei provider.${detailSuffix}`,
         'config',
+        undefined,
+        undefined,
+        degradedList,
       );
     }
     if (sawQuotaOrRate && !sawNonQuotaFailure) {
       throw new ProviderFailureError(
         `Tutti i provider AI disponibili hanno temporaneamente esaurito la quota o il limite di richieste. I progressi salvati sono al sicuro: riprova tra poco.${detailSuffix}`,
         'quota',
+        429,
+        undefined,
+        degradedList,
       );
     }
     if (sawQuotaOrRate) {
       throw new ProviderFailureError(
         `Nessun provider AI ha completato la richiesta (alcuni hanno raggiunto il limite temporaneo e altri hanno restituito errore di modello/rete). I progressi salvati sono al sicuro: riprova tra poco.${detailSuffix}`,
         'quota',
+        429,
+        undefined,
+        degradedList,
       );
     }
     throw new ProviderFailureError(
       `I servizi AI sono temporaneamente non disponibili. I progressi salvati sono stati conservati: riprova tra qualche istante.${detailSuffix}`,
       'transient',
+      502,
+      undefined,
+      degradedList,
     );
   }
 

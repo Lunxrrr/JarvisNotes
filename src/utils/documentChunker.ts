@@ -358,15 +358,30 @@ export function buildContextChunks(
   return chunks;
 }
 
+function extractCodeContinuityHint(segment: ExtractedSegment | undefined): string | undefined {
+  if (!segment) return undefined;
+  const sig = segment.text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /\b(class|interface|enum|public|private|protected)\b/.test(l))
+    .slice(0, 2)
+    .join(' | ')
+    .slice(0, 140);
+  if (sig) return `[Continua codice da ${segment.label}: ${sig}]`;
+  return undefined;
+}
+
 export type SemanticChunkOptions = {
   maxCharsPerBlock?: number;
   maxSegmentsPerBlock?: number;
+  maxCodeCharsPerBlock?: number;
+  maxCodeSegmentsPerBlock?: number;
 };
 
 /**
  * Groups document segments semantically by outline macro-topics (when available) and
- * code/definition continuity, ensuring 100% slide/page coverage with zero overlaps in primary output
- * and light read-only adjacent boundary context.
+ * code/definition continuity, enforcing a strict hard cap on code-dense blocks so multi-slide
+ * implementations (e.g. Java Stack across 6-8 slides) never create mega-blocks that truncate output.
  */
 export function buildSemanticMapChunks(
   segments: ExtractedSegment[],
@@ -377,6 +392,9 @@ export function buildSemanticMapChunks(
 
   const maxChars = options.maxCharsPerBlock ?? 6500;
   const maxSegs = options.maxSegmentsPerBlock ?? 12;
+  const codeMaxChars = Math.min(maxChars, options.maxCodeCharsPerBlock ?? 3800);
+  const codeMaxSegs = Math.min(maxSegs, options.maxCodeSegmentsPerBlock ?? 5);
+  const proseTopicBatchFloor = Math.min(2400, Math.round(maxChars * 0.45));
 
   // Map every segment to its best outline topic by slide/page reference (covering 100% of segments)
   const topicAssignments = new Map<number, OutlineTopic>();
@@ -419,9 +437,11 @@ export function buildSemanticMapChunks(
   let cursor = 0;
 
   while (cursor < segments.length) {
-    const picked: ExtractedSegment[] = [segments[cursor]];
-    let lengthAcc = formatSegmentBlock(segments[cursor]).length;
-    const startTopic = topicAssignments.get(segments[cursor].index);
+    const firstSeg = segments[cursor];
+    const picked: ExtractedSegment[] = [firstSeg];
+    let lengthAcc = formatSegmentBlock(firstSeg).length;
+    let blockHasCode = Boolean(firstSeg.hasCode || looksLikeCode(firstSeg.text));
+    const startTopic = topicAssignments.get(firstSeg.index);
     let idx = cursor + 1;
 
     while (idx < segments.length) {
@@ -429,28 +449,32 @@ export function buildSemanticMapChunks(
       const candidate = segments[idx];
       const candidateTopic = topicAssignments.get(candidate.index);
       const formattedLen = formatSegmentBlock(candidate).length + 2;
+      const candidateHasCode = Boolean(candidate.hasCode || looksLikeCode(candidate.text));
 
       const keepTogether = shouldKeepAdjacentSegmentsTogether(prevSeg, candidate);
       const topicChanged =
         startTopic && candidateTopic && startTopic.id !== candidateTopic.id;
 
-      if (topicChanged && !keepTogether && lengthAcc >= 1400) {
+      // Batch lightweight short prose topics together up to proseTopicBatchFloor; keep code topics distinct
+      const topicBreakFloor = blockHasCode || candidateHasCode ? 1400 : proseTopicBatchFloor;
+      if (topicChanged && !keepTogether && lengthAcc >= topicBreakFloor) {
         break;
       }
 
-      const ceiling = keepTogether ? Math.round(maxChars * 1.35) : maxChars;
-      if (lengthAcc + formattedLen > ceiling) {
-        break;
-      }
-      if (picked.length >= maxSegs && !keepTogether) {
-        break;
-      }
-      if (picked.length >= maxSegs + 5) {
-        break;
+      // Hard cap on code-dense blocks overrides brace-balancing cohesion to prevent truncated outputs
+      if (blockHasCode || candidateHasCode) {
+        if (picked.length >= codeMaxSegs) break;
+        if (lengthAcc + formattedLen > codeMaxChars) break;
+      } else {
+        const ceiling = keepTogether ? Math.round(maxChars * 1.25) : maxChars;
+        if (lengthAcc + formattedLen > ceiling) break;
+        if (picked.length >= maxSegs && !keepTogether) break;
+        if (picked.length >= maxSegs + 3) break;
       }
 
       picked.push(candidate);
       lengthAcc += formattedLen;
+      if (candidateHasCode) blockHasCode = true;
       idx++;
     }
 
@@ -465,6 +489,15 @@ export function buildSemanticMapChunks(
     const nextSeg = last.index + 1 < segments.length ? segments[last.index + 1] : undefined;
     const prevTopic = prevSeg ? topicAssignments.get(prevSeg.index) : undefined;
     const nextTopic = nextSeg ? topicAssignments.get(nextSeg.index) : undefined;
+    const codeContinuity =
+      blockHasCode && prevSeg && (prevSeg.hasCode || looksLikeCode(prevSeg.text))
+        ? extractCodeContinuityHint(prevSeg)
+        : undefined;
+    const basePrevHint = buildOutlineBoundaryHint(prevTopic, prevSeg, 'prev');
+    const prevContext =
+      codeContinuity && basePrevHint
+        ? `${codeContinuity} · ${basePrevHint}`
+        : codeContinuity || basePrevHint;
 
     chunks.push({
       chunkIndex: chunks.length,
@@ -474,7 +507,7 @@ export function buildSemanticMapChunks(
       topicTitle: assignedTopic?.title || inferSegmentTitle(first),
       slideNumbers: picked.map((s) => s.pageOrSlide),
       text: picked.map(formatSegmentBlock).join('\n\n'),
-      prevContext: buildOutlineBoundaryHint(prevTopic, prevSeg, 'prev'),
+      prevContext,
       nextContext: buildOutlineBoundaryHint(nextTopic, nextSeg, 'next'),
       segments: picked,
     });

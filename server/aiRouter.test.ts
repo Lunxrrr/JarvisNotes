@@ -284,3 +284,92 @@ test('AiRouter deprioritizes tight-TPM Groq models on dense prompts and finishes
   assert.equal(hedgedRes.text, 'fast-hedged-b');
 });
 
+test('AiRouter honors preferredProvider lane affinity, excludeProviders circuit breaker, requireVision guard, and fast 504 failover', async () => {
+  const groqTarget: ProviderTarget = {
+    id: 'groq',
+    label: 'Groq',
+    kind: 'openai-compat',
+    apiKey: 'gsk_123',
+    baseUrl: 'https://example.invalid/v1',
+    model: 'openai/gpt-oss-120b',
+    supportsVision: false,
+  };
+  const geminiTarget: ProviderTarget = {
+    id: 'gemini-primary',
+    label: 'Google Gemini',
+    kind: 'gemini',
+    apiKey: 'AIzaTest12345678901234567890',
+    model: 'gemini-4-hydrogen',
+    supportsVision: true,
+  };
+  const cerebrasTarget: ProviderTarget = {
+    id: 'cerebras',
+    label: 'Cerebras',
+    kind: 'openai-compat',
+    apiKey: 'cb_123',
+    baseUrl: 'https://example.invalid/v1',
+    model: 'gpt-oss-120b',
+    supportsVision: false,
+  };
+
+  const seen: string[] = [];
+  const laneRouter = new AiRouter({
+    getChain: () => [geminiTarget, groqTarget, cerebrasTarget],
+    invoker: async (target) => {
+      seen.push(target.id);
+      if (target.id === 'gemini-primary') {
+        throw new ProviderFailureError('Timeout', 'transient', 504);
+      }
+      return `ok-${target.id}`;
+    },
+  });
+
+  // 1. Lane affinity routes directly to preferredProvider='groq'
+  const laneRes = await laneRouter.generate({
+    systemInstruction: 's',
+    prompt: 'short',
+    preferredProvider: 'groq',
+  });
+  assert.equal(laneRes.providerFamily, 'groq');
+  assert.deepEqual(seen, ['groq']);
+
+  // 2. excludeProviders skips gemini and reports degradedProviders when timeout 504 triggers fast failover
+  seen.length = 0;
+  const excludeRes = await laneRouter.generate({
+    systemInstruction: 's',
+    prompt: 'short',
+    excludeProviders: ['gemini'],
+    preferredProvider: 'cerebras',
+  });
+  assert.equal(excludeRes.providerFamily, 'cerebras');
+  assert.deepEqual(seen, ['cerebras']);
+
+  // 3. 504 timeout fails over immediately without retrying the hanging target when another candidate exists
+  seen.length = 0;
+  const timeoutRes = await laneRouter.generate({
+    systemInstruction: 's',
+    prompt: 'short',
+  });
+  assert.equal(timeoutRes.providerId, 'groq');
+  assert.deepEqual(seen, ['gemini-primary', 'groq']);
+  assert.ok(timeoutRes.degradedProviders?.some((d) => d.family === 'gemini'));
+
+  // 4. requireVision restricts to vision-capable targets instead of falling back to text-only Groq/Cerebras
+  seen.length = 0;
+  const visionRouter = new AiRouter({
+    getChain: () => [groqTarget, cerebrasTarget, geminiTarget],
+    invoker: async (target) => {
+      seen.push(target.id);
+      return 'vision-ok';
+    },
+  });
+  const visRes = await visionRouter.generate({
+    systemInstruction: 's',
+    prompt: 'img',
+    images: [{ mimeType: 'image/jpeg', base64: 'AA==' }],
+    requireVision: true,
+  });
+  assert.equal(visRes.providerId, 'gemini-primary');
+  assert.deepEqual(seen, ['gemini-primary']);
+});
+

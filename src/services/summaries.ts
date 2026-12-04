@@ -36,15 +36,28 @@ export function getConfiguredSummaryConcurrency(): number {
   return 2;
 }
 
-class SummaryApiError extends Error {
+export type DegradedProviderHint = {
+  family: string;
+  kind: string;
+  cooldownMs: number;
+};
+
+export class SummaryApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly degradedProviders?: DegradedProviderHint[];
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    degradedProviders?: DegradedProviderHint[],
+  ) {
     super(message);
     this.name = 'SummaryApiError';
     this.status = status;
     this.code = code;
+    this.degradedProviders = degradedProviders;
   }
 }
 
@@ -182,19 +195,27 @@ export async function saveDocumentSummary(
   }
 }
 
-async function fetchActiveProvidersHint(): Promise<number> {
-  if (typeof fetch !== 'function') return 2;
+async function fetchActiveProvidersHint(): Promise<{ count: number; families: string[] }> {
+  if (typeof fetch !== 'function') return { count: 2, families: [] };
   try {
     const res = await fetch('/api/health', { signal: AbortSignal.timeout(1500) });
-    if (!res.ok) return 2;
-    const data = (await res.json()) as { activeProvidersCount?: number };
-    if (typeof data.activeProvidersCount === 'number' && data.activeProvidersCount >= 1) {
-      return Math.min(4, Math.max(1, Math.floor(data.activeProvidersCount)));
-    }
+    if (!res.ok) return { count: 2, families: [] };
+    const data = (await res.json()) as {
+      activeProvidersCount?: number;
+      activeProviderFamilies?: string[];
+    };
+    const families = Array.isArray(data.activeProviderFamilies)
+      ? data.activeProviderFamilies.filter((f): f is string => typeof f === 'string' && f.length > 0)
+      : [];
+    const count =
+      typeof data.activeProvidersCount === 'number' && data.activeProvidersCount >= 1
+        ? Math.min(4, Math.max(1, Math.floor(data.activeProvidersCount)))
+        : Math.min(4, Math.max(2, families.length || 2));
+    return { count, families };
   } catch {
     // Ignore network probe failures and keep conservative default
   }
-  return 2;
+  return { count: 2, families: [] };
 }
 
 export function upsertSectionDeduplicated(
@@ -275,9 +296,11 @@ export function formatSummaryAsPlainText(record: DocumentSummaryRecord): string 
 export type PhaseApiResponse<T> = {
   result: T;
   providerUsed: string;
+  providerFamily?: string;
   modelUsed: string;
   fallbackUsed: boolean;
   fallbackNotice?: string;
+  degradedProviders?: DegradedProviderHint[];
   tokensInput?: number;
   tokensOutput?: number;
   totalTokens?: number;
@@ -334,12 +357,20 @@ async function defaultCallSummaryPhaseApi<T>(
   }
 
   const rawText = await res.text().catch(() => '');
-  let data: Partial<PhaseApiResponse<T>> & { error?: string; code?: string } = {};
+  let data: Partial<PhaseApiResponse<T>> & {
+    error?: string;
+    code?: string;
+    degradedProviders?: DegradedProviderHint[];
+  } = {};
   if (rawText) {
     try {
       const parsed = JSON.parse(rawText);
       if (parsed && typeof parsed === 'object') {
-        data = parsed as Partial<PhaseApiResponse<T>> & { error?: string; code?: string };
+        data = parsed as Partial<PhaseApiResponse<T>> & {
+          error?: string;
+          code?: string;
+          degradedProviders?: DegradedProviderHint[];
+        };
       }
     } catch {
       // Non-JSON response (e.g., Vercel HTML/text 500/504/413)
@@ -362,6 +393,7 @@ async function defaultCallSummaryPhaseApi<T>(
       data.error || fallbackByStatus,
       res.status,
       data.code,
+      data.degradedProviders,
     );
   }
 
@@ -536,12 +568,46 @@ export async function generateOrResumeSummary(
           updatedAt: nowIso,
         };
 
-  const activeProvidersHint =
-    params.concurrency !== undefined ? concurrencyLimit : await fetchActiveProvidersHint();
+  const providerProbe =
+    params.concurrency !== undefined
+      ? { count: concurrencyLimit, families: [] as string[] }
+      : await fetchActiveProvidersHint();
+  const activeProvidersHint = providerProbe.count;
+  const providerFamilies = providerProbe.families;
   const adaptiveMax = Math.max(concurrencyLimit, Math.min(4, activeProvidersHint));
   const adaptiveInitial =
-    params.concurrency !== undefined ? concurrencyLimit : Math.min(adaptiveMax, activeProvidersHint >= 3 ? 3 : 2);
+    params.concurrency !== undefined
+      ? concurrencyLimit
+      : Math.min(adaptiveMax, activeProvidersHint >= 3 ? 3 : 2);
   metrics.concurrencyLimit = adaptiveMax;
+
+  // Client-side circuit breaker shared across parallel lanes (mitigates stateless Vercel isolates)
+  const clientDegradedUntil = new Map<string, number>();
+  const recordDegradedHints = (hints?: DegradedProviderHint[]) => {
+    if (!hints || hints.length === 0) return;
+    const now = Date.now();
+    for (const h of hints) {
+      clientDegradedUntil.set(
+        h.family,
+        Math.max(clientDegradedUntil.get(h.family) ?? 0, now + Math.max(2000, h.cooldownMs)),
+      );
+    }
+  };
+  const getExcludedProviders = () => {
+    const now = Date.now();
+    const excluded: string[] = [];
+    for (const [fam, until] of clientDegradedUntil.entries()) {
+      if (until > now) excluded.push(fam);
+    }
+    return excluded;
+  };
+  const pickLaneProvider = (laneSlot: number): string | undefined => {
+    if (providerFamilies.length === 0) return undefined;
+    const now = Date.now();
+    const healthy = providerFamilies.filter((f) => (clientDegradedUntil.get(f) ?? 0) <= now);
+    const pool = healthy.length > 0 ? healthy : providerFamilies;
+    return pool[laneSlot % pool.length];
+  };
 
   // Instant localStorage checkpoints + coalesced/debounced Supabase DB flushes to reduce write traffic
   let persistChain = Promise.resolve();
@@ -735,7 +801,7 @@ export async function generateOrResumeSummary(
               maxConcurrency: adaptiveMax,
               increaseAfterSuccesses: 2,
             },
-        async (blk, control) => {
+        async (blk, control, workerSlot) => {
           const chunk = chunkMap.get(blk.id);
           if (!chunk) {
             blk.status = 'fatal_error';
@@ -750,12 +816,14 @@ export async function generateOrResumeSummary(
 
           const topicMeta = outlineById.get(blk.topicId);
           const refNums = new Set(chunk.slideNumbers);
-          const blockImages = pickImagesForSegments(
-            extracted.segments.filter((s) => refNums.has(s.pageOrSlide)),
-            3,
-          );
+          const blockSegs = extracted.segments.filter((s) => refNums.has(s.pageOrSlide));
+          const hasLowTextSeg = blockSegs.some((s) => s.hasLowText && s.imageBase64);
+          // Attach images only when slides are genuinely graphic/low-text, allowing text-only providers on code/text blocks
+          const blockImages = hasLowTextSeg ? pickImagesForSegments(blockSegs, 2) : [];
 
           const runBlockCall = async (targetChunk: DocumentChunk, escalate: boolean) => {
+            const preferredProvider = pickLaneProvider(workerSlot);
+            const excludeProviders = getExcludedProviders();
             return phaseCaller<{
               topicId: string;
               title: string;
@@ -774,6 +842,8 @@ export async function generateOrResumeSummary(
               nextContext: targetChunk.nextContext,
               images: blockImages,
               escalate,
+              preferredProvider,
+              excludeProviders,
             });
           };
 
@@ -788,17 +858,28 @@ export async function generateOrResumeSummary(
             try {
               resp = await runBlockCall(chunk, Boolean(retryOnlyBlockId));
             } catch (firstErr: unknown) {
-              if (firstErr instanceof SummaryApiError && firstErr.status === 429) {
-                control.reportRateLimit(1500);
+              if (firstErr instanceof SummaryApiError) {
+                recordDegradedHints(firstErr.degradedProviders);
+                if (firstErr.status === 429) {
+                  control.reportRateLimit(1200);
+                }
               }
-              // 1. Context limit exceeded -> automatically split block into smaller sub-blocks
-              if (
-                firstErr instanceof SummaryApiError &&
-                firstErr.code === 'CONTEXT_LIMIT'
-              ) {
+
+              // Auto-split oversized or failing multi-slide blocks (CONTEXT_LIMIT, MALFORMED_OUTPUT, 502, 504)
+              // instead of retrying the exact same giant block with escalate=true
+              const shouldAutoSplit =
+                !blk.id.includes('-sub') &&
+                (firstErr instanceof SummaryApiError
+                  ? firstErr.code === 'CONTEXT_LIMIT' ||
+                    firstErr.code === 'MALFORMED_OUTPUT' ||
+                    firstErr.status === 502 ||
+                    firstErr.status === 504
+                  : false);
+
+              if (shouldAutoSplit) {
                 const halves = splitChunkIntoSmallerBlocks(chunk);
                 if (halves.length > 1) {
-                  record.retryNotice = `Il blocco "${chunk.rangeLabel}" è stato suddiviso automaticamente in parti più piccole per rispettare i limiti di contesto.`;
+                  record.retryNotice = `Il blocco "${chunk.rangeLabel}" è stato suddiviso automaticamente in parti più piccole per completarlo rapidamente senza errori.`;
                   const replacementStates: SummaryBlockState[] = halves.map((sub, subIdx) => {
                     chunkMap.set(sub.id, sub);
                     return {
@@ -822,7 +903,7 @@ export async function generateOrResumeSummary(
                 }
               }
 
-              // 2. Temporary / malformed failure on block -> escalate once to capable model tier with extra notice
+              // Escalate once on indivisible block failures
               blk.status = 'temp_error';
               blk.escalated = true;
               metrics.retries += 1;
@@ -831,6 +912,7 @@ export async function generateOrResumeSummary(
               resp = await runBlockCall(chunk, true);
             }
 
+            recordDegradedHints(resp.degradedProviders);
             control.reportSuccess();
             recordApiMetrics(resp);
             const section: SummarySection = {
@@ -860,8 +942,11 @@ export async function generateOrResumeSummary(
             const totalCount = (record.blocks ?? []).length;
             await emit(`Completati ${doneCount}/${totalCount} blocchi…`);
           } catch (blockErr: unknown) {
-            if (blockErr instanceof SummaryApiError && blockErr.status === 429) {
-              control.reportRateLimit(2000);
+            if (blockErr instanceof SummaryApiError) {
+              recordDegradedHints(blockErr.degradedProviders);
+              if (blockErr.status === 429) {
+                control.reportRateLimit(1800);
+              }
             }
             // Isolate failure cleanly so other blocks finish uninterrupted!
             blk.status = 'fatal_error';
@@ -890,7 +975,7 @@ export async function generateOrResumeSummary(
       throw new Error(firstErr);
     }
 
-    // Stage 3 — Conditional Reduce Consolidation (skip AI call on small/low-overlap documents)
+    // Stage 3 — Ultra-Light Conditional Reduce (deterministic progression by default; compact AI link only on high overlap)
     if (record.sections.length > 0 && (!record.consolidationNotes || retryOnlyBlockId)) {
       let maxAdjacentOverlap = 0;
       for (let i = 0; i < record.sections.length - 1; i++) {
@@ -901,8 +986,7 @@ export async function generateOrResumeSummary(
       }
 
       const needsAiConsolidation =
-        record.sections.length >= 4 ||
-        (record.sections.length === 3 && maxAdjacentOverlap >= 0.18);
+        record.sections.length >= 4 && maxAdjacentOverlap >= 0.22;
 
       if (!needsAiConsolidation) {
         const progression = record.sections
@@ -914,8 +998,9 @@ export async function generateOrResumeSummary(
             : `Percorso logico tra le sezioni: ${progression}.`;
       } else {
         record.currentPhase = 'consolidating';
-        await emit('Fase 3/4 · Consolidamento finale (Reduce) e collegamenti tra argomenti…');
+        await emit('Fase 3/4 · Consolidamento rapido dei collegamenti tra argomenti…', false);
         try {
+          // Send compact 320-char digests per section (~4-5k chars max) so Reduce finishes in ~3s instead of ~15s
           const phaseCResp = await phaseCaller<{
             consolidationNotes: string;
             refinedSections: Array<{ topicId: string; content: string }>;
@@ -926,7 +1011,7 @@ export async function generateOrResumeSummary(
             sections: record.sections.map((s) => ({
               topicId: s.blockId || s.topicId,
               title: s.title,
-              content: s.content,
+              content: s.content.slice(0, 320),
             })),
           });
 
@@ -934,24 +1019,7 @@ export async function generateOrResumeSummary(
           record.consolidationNotes =
             phaseCResp.result.consolidationNotes ||
             'I macroargomenti seguono la progressione logica del documento originale.';
-
-          if (Array.isArray(phaseCResp.result.refinedSections)) {
-            for (const refined of phaseCResp.result.refinedSections) {
-              if (refined.content && refined.content.trim().length > 160) {
-                const target = record.sections.find(
-                  (s) => s.blockId === refined.topicId || s.topicId === refined.topicId,
-                );
-                if (target) {
-                  record.sections = upsertSectionDeduplicated(record.sections, {
-                    ...target,
-                    content: refined.content.trim(),
-                    updatedAt: new Date().toISOString(),
-                  });
-                }
-              }
-            }
-          }
-          await emit('Consolidamento finale completato.');
+          await emit('Consolidamento finale completato.', false);
         } catch {
           if (!record.consolidationNotes) {
             record.consolidationNotes =

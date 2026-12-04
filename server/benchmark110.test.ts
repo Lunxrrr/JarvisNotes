@@ -4,8 +4,8 @@ import { AiRouter, ProviderFailureError, type ProviderTarget } from './aiRouter'
 import {
   buildPhaseAPrompt,
   buildPhaseBPrompt,
-  extractJsonObject,
   normalizeOutline,
+  parsePhaseBOutput,
 } from './summaryPrompts';
 import { runConcurrentQueue } from '../src/utils/concurrencyQueue';
 import {
@@ -169,10 +169,12 @@ test('110-slide Java Exceptions deck: compact index covers 100% slides and Map-R
   );
 
   // 2. Semantic topic-grouped Map chunks cover 100% of slides with zero dropped slides
+  //    and enforce strict <= 5 slides cap on code-dense blocks
   const mapChunks = buildSemanticMapChunks(segments, outline.macroTopics);
   const coveredSlides = new Set(mapChunks.flatMap((c) => c.slideNumbers));
   assert.equal(coveredSlides.size, 110);
-  assert.ok(mapChunks.length >= 10 && mapChunks.length <= 20);
+  assert.ok(mapChunks.length >= 10 && mapChunks.length <= 32, `Unexpected chunk count: ${mapChunks.length}`);
+  assert.ok(mapChunks.every((c) => c.slideNumbers.length <= 5));
 
   // Also compare legacy naive chunking vs semantic Map chunks
   const legacyChunks = buildContextChunks(segments, 6500, 1);
@@ -200,10 +202,7 @@ test('110-slide Java Exceptions deck: compact index covers 100% slides and Map-R
         throw new ProviderFailureError('Temporary 503', 'transient', 503);
       }
       return {
-        text: JSON.stringify({
-          content: `### ${req.prompt.slice(0, 40)}\nSpiegazione tecnica Java con \`Throwable\` e \`finally\`.`,
-          sourceRefs: ['Slide 1-11'],
-        }),
+        text: `<REFS>Slide 1-11</REFS>\n<CONTENT>\n### ${req.prompt.slice(0, 40)}\nSpiegazione tecnica Java con \`Throwable\` e \`finally\`.\n</CONTENT>`,
         tokensInput: Math.round(req.prompt.length / 4),
         tokensOutput: 220,
         totalTokens: Math.round(req.prompt.length / 4) + 220,
@@ -222,7 +221,7 @@ test('110-slide Java Exceptions deck: compact index covers 100% slides and Map-R
       nextContext: chunk.nextContext,
     });
     const res = await router.generate({ systemInstruction: 's', prompt, taskRole: 'long_context' });
-    return extractJsonObject(res.text);
+    return parsePhaseBOutput(res.text, [chunk.rangeLabel]);
   });
   const seqMs = Date.now() - tSeqStart;
 
@@ -237,7 +236,7 @@ test('110-slide Java Exceptions deck: compact index covers 100% slides and Map-R
       nextContext: chunk.nextContext,
     });
     const res = await router.generate({ systemInstruction: 's', prompt, taskRole: 'long_context' });
-    return extractJsonObject(res.text);
+    return parsePhaseBOutput(res.text, [chunk.rangeLabel]);
   });
   const parMs = Date.now() - tParStart;
 

@@ -3,6 +3,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import {
   buildProviderChainFromEnv,
   defaultAiRouter,
+  getActiveProviderFamiliesFromEnv,
   getProviderFamily,
   ProviderFailureError,
   type AiImagePart,
@@ -12,9 +13,9 @@ import {
   buildPhaseBPrompt,
   extractJsonObject,
   normalizeOutline,
+  parsePhaseBOutput,
   PHASE_A_SCHEMA,
   PHASE_A_SYSTEM,
-  PHASE_B_SCHEMA,
   PHASE_B_SYSTEM,
   PHASE_C_SCHEMA,
   PHASE_C_SYSTEM,
@@ -271,10 +272,12 @@ export function countActiveProviderFamilies(
 }
 
 export function handleHealth(_req: ApiRequest, res: ApiResponse): void {
+  const activeProviderFamilies = getActiveProviderFamiliesFromEnv();
   sendJson(res, 200, {
     ok: true,
     mode: hasServerSupabaseConfig() ? 'cloud' : 'local',
-    activeProvidersCount: countActiveProviderFamilies(),
+    activeProvidersCount: activeProviderFamilies.length,
+    activeProviderFamilies,
   });
 }
 
@@ -553,6 +556,17 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
     }
   }
 
+  const preferredProvider =
+    typeof body.preferredProvider === 'string' && body.preferredProvider.trim()
+      ? body.preferredProvider.trim().slice(0, 40)
+      : undefined;
+  const excludeProviders = Array.isArray(body.excludeProviders)
+    ? body.excludeProviders
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        .map((p) => p.trim().slice(0, 40))
+        .slice(0, 10)
+    : undefined;
+
   try {
     if (phase === 'analyze') {
       const documentName =
@@ -587,9 +601,11 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
         images,
         jsonMode: true,
         geminiSchema: PHASE_A_SCHEMA,
-        timeoutMs: 26_000,
-        totalBudgetMs: 46_000,
-        hedgedAfterMs: 5_500,
+        timeoutMs: 22_000,
+        totalBudgetMs: 44_000,
+        hedgedAfterMs: 4_000,
+        preferredProvider,
+        excludeProviders,
       });
 
       let parsed: Record<string, unknown>;
@@ -603,8 +619,8 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
           prompt: aiResult.text.slice(0, 14_000),
           jsonMode: true,
           geminiSchema: PHASE_A_SCHEMA,
-          timeoutMs: 18_000,
-          totalBudgetMs: 22_000,
+          timeoutMs: 16_000,
+          totalBudgetMs: 20_000,
         });
         parsed = extractJsonObject(repairRes.text);
       }
@@ -613,9 +629,11 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
       sendJson(res, 200, {
         result: outline,
         providerUsed: aiResult.providerLabel,
+        providerFamily: aiResult.providerFamily,
         modelUsed: aiResult.model,
         fallbackUsed: aiResult.fallbackUsed,
         fallbackNotice: aiResult.fallbackNotice,
+        degradedProviders: aiResult.degradedProviders,
         tokensInput: aiResult.tokensInput,
         tokensOutput: aiResult.tokensOutput,
         totalTokens: aiResult.totalTokens,
@@ -665,6 +683,12 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
         return;
       }
 
+      const strippedTextLen = blockText
+        .replace(/\[(?:Slide|Pagina|Sezione)\s+\d+[^\]]*\]/gi, '')
+        .replace(/\[Pagina con testo scarso[^\]]*\]/gi, '')
+        .trim().length;
+      const requireVision = images.length > 0 && strippedTextLen < 80;
+
       const aiResult = await defaultAiRouter.generate({
         taskRole: escalate ? 'capable' : 'long_context',
         systemInstruction: PHASE_B_SYSTEM,
@@ -680,54 +704,27 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
           nextContext,
         }),
         images,
-        jsonMode: true,
-        geminiSchema: PHASE_B_SCHEMA,
-        timeoutMs: escalate ? 36_000 : 30_000,
-        totalBudgetMs: 48_000,
+        jsonMode: false,
+        timeoutMs: escalate ? 24_000 : 16_000,
+        totalBudgetMs: 42_000,
+        preferredProvider,
+        excludeProviders,
+        requireVision,
       });
 
-      let content = '';
-      let sourceRefs =
+      const defaultRefs =
         Array.isArray(topic.sourceRefs) && topic.sourceRefs.length > 0
           ? topic.sourceRefs
           : [rangeLabel];
-      try {
-        const parsed = extractJsonObject(aiResult.text);
-        content = typeof parsed.content === 'string' ? parsed.content.trim() : '';
-        if (Array.isArray(parsed.sourceRefs)) {
-          const cleanedRefs = parsed.sourceRefs.filter(
-            (r): r is string => typeof r === 'string' && r.trim().length > 0,
-          );
-          if (cleanedRefs.length > 0) sourceRefs = cleanedRefs;
-        }
-      } catch {
-        const rawTrimmed = aiResult.text.trim();
-        if (rawTrimmed.startsWith('{')) {
-          try {
-            const repairRes = await defaultAiRouter.generate({
-              taskRole: 'fast',
-              systemInstruction:
-                'Estrai e correggi il JSON seguente mantenendo intatto il testo markdown e il codice in "content" e i riferimenti in "sourceRefs".',
-              prompt: rawTrimmed.slice(0, 16_000),
-              jsonMode: true,
-              geminiSchema: PHASE_B_SCHEMA,
-              timeoutMs: 14_000,
-              totalBudgetMs: 18_000,
-            });
-            const repaired = extractJsonObject(repairRes.text);
-            content = typeof repaired.content === 'string' ? repaired.content.trim() : '';
-          } catch {
-            content = rawTrimmed;
-          }
-        } else {
-          content = rawTrimmed;
-        }
-      }
+      const parsedOut = parsePhaseBOutput(aiResult.text, defaultRefs);
+      const content = parsedOut.content;
+      const sourceRefs = parsedOut.sourceRefs;
 
       if (!content || content.length < 25) {
         sendJson(res, 502, {
           error: 'Risposta del modello incompleta per questa sezione.',
           code: 'MALFORMED_OUTPUT',
+          degradedProviders: aiResult.degradedProviders,
         });
         return;
       }
@@ -740,9 +737,11 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
           sourceRefs,
         },
         providerUsed: aiResult.providerLabel,
+        providerFamily: aiResult.providerFamily,
         modelUsed: aiResult.model,
         fallbackUsed: aiResult.fallbackUsed,
         fallbackNotice: aiResult.fallbackNotice,
+        degradedProviders: aiResult.degradedProviders,
         tokensInput: aiResult.tokensInput,
         tokensOutput: aiResult.tokensOutput,
         totalTokens: aiResult.totalTokens,
@@ -893,6 +892,7 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
       sendJson(res, status, {
         error: err.message,
         code: err.kind === 'context_limit' ? 'CONTEXT_LIMIT' : err.kind.toUpperCase(),
+        degradedProviders: err.degradedProviders,
       });
       return;
     }
