@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractJsonObject, normalizeOutline, parsePhaseBOutput } from './summaryPrompts';
+import {
+  buildPhaseBPrompt,
+  extractJsonObject,
+  normalizeOutline,
+  parsePhaseBOutput,
+  PHASE_B_SYSTEM,
+} from './summaryPrompts';
 
 test('extractJsonObject parses fenced JSON blocks and leading/trailing prose', () => {
   const fenced = 'Ecco il risultato:\n```json\n{"lessonTitle": "Reti Neurali", "macroTopics": []}\n```\nFine.';
@@ -75,3 +81,25 @@ public class Stack<T> {
   assert.match(parsedTrunc.content, /Pop & Peek/);
 });
 
+test('PHASE_B_SYSTEM and buildPhaseBPrompt enforce Metodo @Studia visual rhythm, LaTeX, tables, and typed IDE code within free-tier budget', () => {
+  assert.match(PHASE_B_SYSTEM, /Metodo @Studia/);
+  assert.match(PHASE_B_SYSTEM, /Micro-paragrafi ariosi/i);
+  assert.match(PHASE_B_SYSTEM, /\\boxed/);
+  assert.match(PHASE_B_SYSTEM, /\$\$...\$\$/);
+  assert.match(PHASE_B_SYSTEM, /tabelle Markdown/i);
+  assert.match(PHASE_B_SYSTEM, /```java/);
+  assert.match(PHASE_B_SYSTEM, /Zero meta-commenti/i);
+  assert.match(PHASE_B_SYSTEM, /<REFS>Slide X-Y<\/REFS>/);
+  assert.match(PHASE_B_SYSTEM, /<CONTENT>/);
+  assert.ok(PHASE_B_SYSTEM.length <= 2400, `Expected compact system prompt for free-tier TPM, got ${PHASE_B_SYSTEM.length} chars`);
+
+  const prompt = buildPhaseBPrompt({
+    lessonTitle: 'Strutture Dati in Java',
+    topicTitle: 'Stack<T>',
+    rangeLabel: 'Slide 12-15',
+    blockText: '[Slide 12]\npublic class Stack<T> {}',
+  });
+  assert.match(prompt, /Metodo @Studia/);
+  assert.match(prompt, /LaTeX/);
+  assert.match(prompt, /<REFS>\.\.\.<\/REFS>/);
+});

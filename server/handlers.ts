@@ -705,8 +705,8 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
         }),
         images,
         jsonMode: false,
-        timeoutMs: escalate ? 24_000 : 16_000,
-        totalBudgetMs: 42_000,
+        timeoutMs: escalate ? 26_000 : 19_000,
+        totalBudgetMs: 44_000,
         preferredProvider,
         excludeProviders,
         requireVision,
@@ -783,7 +783,7 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
         systemInstruction: PHASE_C_SYSTEM,
         prompt:
           `Lezione: "${lessonTitle}"\n\nEstratti delle sezioni elaborate:\n${sectionsText}\n\n` +
-          'Fase Reduce — Consolidamento finale: produci consolidationNotes con i collegamenti logici tra gli argomenti. Lascia refinedSections vuoto [] se non ci sono duplicazioni evidenti.',
+          'Fase Reduce — Consolidamento finale (@Studia): produci consolidationNotes in prosa discorsiva mostrando il filo logico causa-effetto tra i concetti della lezione. Lascia refinedSections vuoto [] se non ci sono duplicazioni letterali evidenti.',
         jsonMode: true,
         geminiSchema: PHASE_C_SCHEMA,
         timeoutMs: 28_000,
@@ -808,9 +808,11 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
       sendJson(res, 200, {
         result: { consolidationNotes, refinedSections },
         providerUsed: aiResult.providerLabel,
+        providerFamily: aiResult.providerFamily,
         modelUsed: aiResult.model,
         fallbackUsed: aiResult.fallbackUsed,
         fallbackNotice: aiResult.fallbackNotice,
+        degradedProviders: aiResult.degradedProviders,
         tokensInput: aiResult.tokensInput,
         tokensOutput: aiResult.tokensOutput,
         totalTokens: aiResult.totalTokens,
@@ -843,9 +845,9 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
       taskRole: 'capable',
       systemInstruction: PHASE_D_SYSTEM,
       prompt:
-        `Lezione: "${lessonTitle}"\n\nSTRUTTURA INIZIALE (Fase 1):\n${outlineSummary}\n\n` +
+        `Lezione: "${lessonTitle}"\n\nSTRUTTURA DIDATTICA INIZIALE (Fase 1):\n${outlineSummary}\n\n` +
         `SEZIONI PRODOTTE:\n${sectionDigest}\n\n` +
-        'Fase 4 — Verifica completezza rispetto ai macroargomenti iniziali. Restituisci JSON valido.',
+        'Fase 4 — Verifica completezza dei macroargomenti didattici (ignora copertine, obiettivi, sommari e bibliografia). Restituisci JSON valido.',
       jsonMode: true,
       geminiSchema: PHASE_D_SCHEMA,
       timeoutMs: 24_000,
@@ -867,12 +869,14 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
         notes:
           typeof parsed.notes === 'string' && parsed.notes.trim()
             ? parsed.notes.trim()
-            : 'Verifica completata rispetto alla struttura iniziale del documento.',
+            : 'Verifica completata rispetto ai macroargomenti didattici del documento.',
       },
       providerUsed: aiResult.providerLabel,
+      providerFamily: aiResult.providerFamily,
       modelUsed: aiResult.model,
       fallbackUsed: aiResult.fallbackUsed,
       fallbackNotice: aiResult.fallbackNotice,
+      degradedProviders: aiResult.degradedProviders,
       tokensInput: aiResult.tokensInput,
       tokensOutput: aiResult.tokensOutput,
       totalTokens: aiResult.totalTokens,

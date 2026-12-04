@@ -7,6 +7,7 @@ import {
   estimateTextOverlapRatio,
   estimateTokenCount,
   extractStructuredSlideText,
+  markStructuralSegments,
   selectRelevantChunksForTopic,
   splitChunkIntoSmallerBlocks,
   stripRepetitiveSlideBoilerplate,
@@ -172,3 +173,68 @@ test('buildSemanticMapChunks enforces strict code hard cap on 8-slide Java Stack
   const covered = new Set(chunks.flatMap((c) => c.slideNumbers));
   assert.equal(covered.size, 8);
 });
+
+test('markStructuralSegments skips cover, objectives, agenda and closing slides without dropping real content', () => {
+  const segments: ExtractedSegment[] = [
+    {
+      index: 0,
+      label: 'Slide 1',
+      pageOrSlide: 1,
+      title: 'Corso di Programmazione II',
+      text: 'Corso di Programmazione II\nLezione 4: Strutture Dati\nProf. Mario Rossi\nA.A. 2025/2026',
+    },
+    {
+      index: 1,
+      label: 'Slide 2',
+      pageOrSlide: 2,
+      title: 'Obiettivi della lezione',
+      text: 'Obiettivi della lezione\n- Comprendere le pile LIFO\n- Implementare uno Stack generico',
+    },
+    {
+      index: 2,
+      label: 'Slide 3',
+      pageOrSlide: 3,
+      title: 'Sommario',
+      text: 'Sommario\n1. Definizione di Stack\n2. Implementazione con array\n3. Complessità temporale',
+    },
+    {
+      index: 3,
+      label: 'Slide 4',
+      pageOrSlide: 4,
+      title: 'Indice di un Array e Gestione Top',
+      text: 'Indice di un Array e Gestione Top\nPer rappresentare una pila su array manteniamo un indice top inizializzato a -1. Quando eseguiamo push incrementiamo top e scriviamo il valore.',
+    },
+    {
+      index: 4,
+      label: 'Slide 5',
+      pageOrSlide: 5,
+      title: 'Implementazione Push',
+      text: 'public void push(T item) {\n  if (top == data.length - 1) resize();\n  data[++top] = item;\n}',
+      hasCode: true,
+    },
+    {
+      index: 5,
+      label: 'Slide 6',
+      pageOrSlide: 6,
+      title: 'Bibliografia e Riferimenti',
+      text: 'Bibliografia\n- Cay Horstmann, Concetti di informatica\n- Grazie per l’attenzione!',
+    },
+  ];
+
+  const res = markStructuralSegments(segments);
+  assert.deepEqual(res.skippedSlideNumbers, [1, 2, 3, 6]);
+  assert.equal(res.segments[3].skippedStructural, undefined);
+  assert.equal(res.segments[4].skippedStructural, undefined);
+
+  // Phase 1 index and Phase 2 chunks exclude skipped structural slides cleanly
+  const compactIndex = buildCompactDocumentIndex(res.segments);
+  assert.ok(!compactIndex.includes('Obiettivi della lezione'));
+  assert.ok(!compactIndex.includes('Slide 3 | Sommario'));
+  assert.match(compactIndex, /Slide 4/);
+  assert.match(compactIndex, /Slide 5/);
+
+  const chunks = buildSemanticMapChunks(res.segments);
+  const coveredSlides = chunks.flatMap((c) => c.slideNumbers);
+  assert.deepEqual(coveredSlides, [4, 5]);
+});
+

@@ -1021,56 +1021,21 @@
   color: var(--muted);
 }
 .shell .summary-section-body {
-  padding: 4px 20px 20px;
+  padding: 16px 22px 22px;
   border-top: 1px solid var(--line);
 }
-.shell .summary-prose {
-  font-size: 15px;
-  line-height: 1.72;
-  color: var(--text);
-}
-.shell .summary-prose h3,
-.shell .summary-prose h4 {
-  margin: 18px 0 8px;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--accent);
-}
-.shell .summary-prose p {
-  margin: 10px 0;
-  color: var(--text);
-}
-.shell .summary-prose ul {
-  margin: 8px 0 12px;
-  padding-left: 22px;
-  list-style: disc;
-}
-.shell .summary-prose ol {
-  margin: 8px 0 12px;
-  padding-left: 22px;
-  list-style: decimal;
-}
-.shell .summary-prose li {
-  margin: 5px 0;
-}
-.shell .summary-inline-code {
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--side);
+.shell .summary-prose .katex-display {
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  border-radius: 0.75rem;
   border: 1px solid var(--line);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.9em;
-}
-.shell .summary-code-block {
-  margin: 12px 0;
-  padding: 13px 15px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--side);
+  background: color-mix(in srgb, var(--side) 75%, transparent);
   overflow-x: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px;
-  line-height: 1.55;
+  overflow-y: hidden;
+  text-align: center;
+}
+.shell.dark .summary-prose .katex {
+  color: #f4f4f5;
 }
 .shell .summary-extra-card {
   border: 1px solid var(--line);

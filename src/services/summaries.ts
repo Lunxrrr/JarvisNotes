@@ -3,6 +3,7 @@ import {
   buildCompactDocumentIndex,
   buildSemanticMapChunks,
   estimateTextOverlapRatio,
+  markStructuralSegments,
   parseReferencedNumbers,
   splitChunkIntoSmallerBlocks,
   stripRepetitiveSlideBoilerplate,
@@ -703,6 +704,11 @@ export async function generateOrResumeSummary(
       extracted = { ...extracted, segments: cleanedExtraction.segments };
     }
 
+    const structuralFiltered = markStructuralSegments(extracted.segments);
+    if (structuralFiltered.skippedSlideNumbers.length > 0) {
+      extracted = { ...extracted, segments: structuralFiltered.segments };
+    }
+
     record.documentKind = extracted.kind;
     record.totalUnits = extracted.totalUnits;
 
@@ -720,13 +726,15 @@ export async function generateOrResumeSummary(
       record.currentPhase = 'analyzing';
       await emit('Fase 1/4 · Analisi rapida dell’indice completo e dei macroargomenti…');
 
-      const compactIndex = buildCompactDocumentIndex(extracted.segments, 11_000);
-      const totalExtractedTextChars = extracted.segments.reduce(
+      const didacticSegments = extracted.segments.filter((s) => !s.skippedStructural);
+      const overviewSegments = didacticSegments.length > 0 ? didacticSegments : extracted.segments;
+      const compactIndex = buildCompactDocumentIndex(overviewSegments, 11_000);
+      const totalExtractedTextChars = overviewSegments.reduce(
         (acc, seg) => acc + seg.text.trim().length,
         0,
       );
       const overviewImages =
-        totalExtractedTextChars < 1200 ? pickImagesForSegments(extracted.segments, 4) : [];
+        totalExtractedTextChars < 1200 ? pickImagesForSegments(overviewSegments, 4) : [];
 
       const phaseAResp = await phaseCaller<DocumentOutline>({
         userId,
@@ -1033,12 +1041,14 @@ export async function generateOrResumeSummary(
     record.currentPhase = 'verifying';
     await emit('Fase 4/4 · Verifica deterministica della copertura…', false);
 
+    const didacticUnits = extracted.segments.filter((s) => !s.skippedStructural);
+    const skippedStructuralCount = extracted.segments.length - didacticUnits.length;
     const coveredUnits = new Set(
       finalBlocks
         .filter((b) => b.status === 'completed')
         .flatMap((b) => b.slideNumbers),
     );
-    const missingUnits = extracted.segments
+    const missingUnits = didacticUnits
       .map((s) => s.pageOrSlide)
       .filter((n) => !coveredUnits.has(n));
 
@@ -1067,7 +1077,9 @@ export async function generateOrResumeSummary(
       ],
       notes:
         failedBlocks.length === 0 && missingUnits.length === 0 && anomalyWarnings.length === 0
-          ? `Verifica deterministica superata: tutti i ${finalBlocks.length} blocchi (${coveredUnits.size}/${extracted.segments.length} unità) coperti.`
+          ? skippedStructuralCount > 0
+            ? `Verifica deterministica superata: tutti i ${finalBlocks.length} blocchi (${coveredUnits.size}/${didacticUnits.length} unità didattiche, escluse ${skippedStructuralCount} slide strutturali) coperti.`
+            : `Verifica deterministica superata: tutti i ${finalBlocks.length} blocchi (${coveredUnits.size}/${didacticUnits.length} unità) coperti.`
           : `Completati ${completedCount} blocchi su ${finalBlocks.length}. Rilevate ${failedBlocks.length + missingUnits.length + anomalyWarnings.length} anomalie da verificare.`,
     };
 

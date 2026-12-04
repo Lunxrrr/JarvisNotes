@@ -8,6 +8,7 @@ export type ExtractedSegment = {
   text: string;
   hasLowText?: boolean;
   hasCode?: boolean;
+  skippedStructural?: boolean;
   imageBase64?: string;
   imageMimeType?: string;
 };

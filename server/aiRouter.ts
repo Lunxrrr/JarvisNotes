@@ -322,7 +322,6 @@ export function buildProviderChainFromEnv(
 
       pushGemini(backupTargets, 'gemini-38-flash', 'Google Gemini 3.8 Flash', 'gemini-3.8-flash');
       pushGemini(backupTargets, 'gemini-35-lite', 'Google Gemini 3.5 Lite', 'gemini-3.5-flash-lite');
-      pushGemini(backupTargets, 'gemini-flash-std', 'Google Gemini 2.5 Flash', 'gemini-2.5-flash');
       continue;
     }
 

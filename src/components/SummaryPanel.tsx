@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { isValidElement, useEffect, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -10,6 +10,22 @@ import {
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
+import { PrismLight as SyntaxHighlighter } from 'react-syntax-highlighter';
+import vscDarkPlus from 'react-syntax-highlighter/dist/esm/styles/prism/vsc-dark-plus';
+import java from 'react-syntax-highlighter/dist/esm/languages/prism/java';
+import c from 'react-syntax-highlighter/dist/esm/languages/prism/c';
+import cpp from 'react-syntax-highlighter/dist/esm/languages/prism/cpp';
+import python from 'react-syntax-highlighter/dist/esm/languages/prism/python';
+import javascript from 'react-syntax-highlighter/dist/esm/languages/prism/javascript';
+import typescript from 'react-syntax-highlighter/dist/esm/languages/prism/typescript';
+import sql from 'react-syntax-highlighter/dist/esm/languages/prism/sql';
+import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash';
+import json from 'react-syntax-highlighter/dist/esm/languages/prism/json';
 import {
   fetchDocumentSummary,
   formatSummaryAsPlainText,
@@ -17,6 +33,34 @@ import {
 } from '../services/summaries';
 import type { DocumentSummaryRecord, SummarySection } from '../utils/summaryTypes';
 import type { WorkspaceItem } from '../utils/workspace';
+
+SyntaxHighlighter.registerLanguage('java', java);
+SyntaxHighlighter.registerLanguage('c', c);
+SyntaxHighlighter.registerLanguage('cpp', cpp);
+SyntaxHighlighter.registerLanguage('python', python);
+SyntaxHighlighter.registerLanguage('javascript', javascript);
+SyntaxHighlighter.registerLanguage('typescript', typescript);
+SyntaxHighlighter.registerLanguage('sql', sql);
+SyntaxHighlighter.registerLanguage('bash', bash);
+SyntaxHighlighter.registerLanguage('json', json);
+
+const LANGUAGE_ALIASES: Record<string, string> = {
+  java: 'java',
+  c: 'c',
+  cpp: 'cpp',
+  'c++': 'cpp',
+  python: 'python',
+  py: 'python',
+  javascript: 'javascript',
+  js: 'javascript',
+  typescript: 'typescript',
+  ts: 'typescript',
+  sql: 'sql',
+  bash: 'bash',
+  sh: 'bash',
+  shell: 'bash',
+  json: 'json',
+};
 
 type SummaryPanelProps = {
   userId: string;
@@ -27,138 +71,193 @@ function getSectionKey(section: SummarySection): string {
   return section.blockId || section.topicId || section.id;
 }
 
-function renderInlineFormatting(text: string) {
-  // Split safely on **bold** and `code` tokens without raw HTML injection
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return tokens.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
-        <code key={idx} className="summary-inline-code">
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    return <Fragment key={idx}>{part}</Fragment>;
-  });
+function normalizeMathDelimiters(markdown: string): string {
+  // Convert \[...\] and \(...\) delimiters outside fenced/inline code into $$...$$ and $...$ for remark-math
+  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      return seg
+        .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => `\n$$\n${inner.trim()}\n$$\n`)
+        .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
+    })
+    .join('');
 }
 
-function FormattedStudyContent({ content }: { content: string }) {
-  const blocks: Array<
-    | { type: 'heading'; level: 3 | 4; text: string }
-    | { type: 'list'; ordered: boolean; items: string[] }
-    | { type: 'code'; text: string }
-    | { type: 'paragraph'; text: string }
-  > = [];
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return '';
+}
 
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
-  let i = 0;
+function CodeBlockCard({ language, code }: { language?: string; code: string }) {
+  const [copiedCode, setCopiedCode] = useState(false);
+  const rawLang = (language || '').trim().toLowerCase();
+  const prismLang = LANGUAGE_ALIASES[rawLang];
+  const badgeLabel = (rawLang || 'code').toUpperCase();
 
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
+  async function handleCopyCode() {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Clipboard blocked silently
     }
-
-    if (trimmed.startsWith('```')) {
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push({ type: 'code', text: codeLines.join('\n') });
-      continue;
-    }
-
-    if (trimmed.startsWith('### ')) {
-      blocks.push({ type: 'heading', level: 4, text: trimmed.slice(4).trim() });
-      i++;
-      continue;
-    }
-
-    if (trimmed.startsWith('## ')) {
-      blocks.push({ type: 'heading', level: 3, text: trimmed.slice(3).trim() });
-      i++;
-      continue;
-    }
-
-    if (/^[-*•]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*•]\s+/, ''));
-        i++;
-      }
-      blocks.push({ type: 'list', ordered: false, items });
-      continue;
-    }
-
-    if (/^\d+[.)]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ''));
-        i++;
-      }
-      blocks.push({ type: 'list', ordered: true, items });
-      continue;
-    }
-
-    const paraLines: string[] = [trimmed];
-    i++;
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !lines[i].trim().startsWith('#') &&
-      !lines[i].trim().startsWith('```') &&
-      !/^[-*•]\s+/.test(lines[i].trim()) &&
-      !/^\d+[.)]\s+/.test(lines[i].trim())
-    ) {
-      paraLines.push(lines[i].trim());
-      i++;
-    }
-    blocks.push({ type: 'paragraph', text: paraLines.join(' ') });
   }
 
   return (
-    <div className="summary-prose">
-      {blocks.map((block, idx) => {
-        if (block.type === 'heading') {
-          return block.level === 3 ? (
-            <h3 key={idx}>{renderInlineFormatting(block.text)}</h3>
+    <div
+      className="my-4 overflow-hidden rounded-xl border border-white/10 bg-[#1e1e1e] shadow-sm"
+      data-testid="summary-code-card"
+    >
+      <div className="flex items-center justify-between border-b border-white/10 bg-[#252526] px-4 py-2">
+        <span className="font-mono text-[11px] font-semibold tracking-wider text-zinc-300">
+          {badgeLabel}
+        </span>
+        <button
+          type="button"
+          onClick={() => void handleCopyCode()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:bg-white/10"
+        >
+          {copiedCode ? (
+            <>
+              <Check size={13} aria-hidden="true" />
+              Copiato
+            </>
           ) : (
-            <h4 key={idx}>{renderInlineFormatting(block.text)}</h4>
-          );
-        }
-        if (block.type === 'code') {
-          return (
-            <pre key={idx} className="summary-code-block">
-              <code>{block.text}</code>
-            </pre>
-          );
-        }
-        if (block.type === 'list') {
-          return block.ordered ? (
-            <ol key={idx}>
-              {block.items.map((it, itemIdx) => (
-                <li key={itemIdx}>{renderInlineFormatting(it)}</li>
-              ))}
-            </ol>
-          ) : (
-            <ul key={idx}>
-              {block.items.map((it, itemIdx) => (
-                <li key={itemIdx}>{renderInlineFormatting(it)}</li>
-              ))}
-            </ul>
-          );
-        }
-        return <p key={idx}>{renderInlineFormatting(block.text)}</p>;
-      })}
+            <>
+              <Copy size={13} aria-hidden="true" />
+              Copia codice
+            </>
+          )}
+        </button>
+      </div>
+      {prismLang ? (
+        <SyntaxHighlighter
+          language={prismLang}
+          style={vscDarkPlus}
+          PreTag="div"
+          customStyle={{
+            margin: 0,
+            padding: '1rem',
+            background: 'transparent',
+            fontSize: '0.84rem',
+            lineHeight: '1.6',
+          }}
+          codeTagProps={{
+            style: {
+              fontFamily:
+                'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+            },
+          }}
+        >
+          {code}
+        </SyntaxHighlighter>
+      ) : (
+        <pre className="m-0 overflow-x-auto p-4 font-mono text-[13.5px] leading-relaxed text-zinc-100">
+          <code>{code}</code>
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function FormattedStudyContent({ content }: { content: string }) {
+  const prepared = normalizeMathDelimiters(content.replace(/\r\n/g, '\n'));
+
+  return (
+    <div className="summary-prose space-y-3.5 text-[15px] leading-relaxed text-[var(--text)]">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        components={{
+          h3: ({ children }) => (
+            <h3 className="mt-6 mb-2 text-[17px] font-bold tracking-tight text-[var(--accent)] first:mt-0">
+              {children}
+            </h3>
+          ),
+          h4: ({ children }) => (
+            <h4 className="mt-5 mb-2 text-[15.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+              {children}
+            </h4>
+          ),
+          p: ({ children }) => (
+            <p className="my-0 leading-[1.75] text-[var(--text)]">{children}</p>
+          ),
+          strong: ({ children }) => (
+            <strong className="font-semibold text-zinc-950 dark:text-white">{children}</strong>
+          ),
+          em: ({ children }) => (
+            <em className="italic text-zinc-700 dark:text-zinc-300">{children}</em>
+          ),
+          ul: ({ children }) => (
+            <ul className="my-2 list-disc space-y-1.5 pl-5">{children}</ul>
+          ),
+          ol: ({ children }) => (
+            <ol className="my-2 list-decimal space-y-1.5 pl-5">{children}</ol>
+          ),
+          li: ({ children }) => <li className="pl-1 leading-[1.7]">{children}</li>,
+          blockquote: ({ children }) => (
+            <blockquote className="my-4 rounded-r-xl border-l-4 border-[var(--accent)] bg-[var(--side)] px-4 py-3 text-[14.5px] leading-relaxed">
+              {children}
+            </blockquote>
+          ),
+          hr: () => <hr className="my-5 border-t border-[var(--line)]" />,
+          table: ({ children }) => (
+            <div className="my-5 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--side)]/40">
+              <table className="w-full border-collapse text-left text-[14px]">{children}</table>
+            </div>
+          ),
+          thead: ({ children }) => (
+            <thead className="border-b border-[var(--line)] bg-[var(--side)] text-xs font-semibold tracking-wide text-zinc-700 uppercase dark:text-zinc-200">
+              {children}
+            </thead>
+          ),
+          th: ({ children }) => (
+            <th className="px-4 py-2.5 font-semibold whitespace-nowrap">{children}</th>
+          ),
+          td: ({ children }) => (
+            <td className="border-t border-[var(--line)] px-4 py-2.5 align-top leading-relaxed">
+              {children}
+            </td>
+          ),
+          tr: ({ children }) => (
+            <tr className="transition-colors hover:bg-[var(--hover)]">{children}</tr>
+          ),
+          pre: ({ children }) => {
+            if (isValidElement(children) && children.type === CodeBlockCard) {
+              return <>{children}</>;
+            }
+            const fallbackCode = extractNodeText(children).replace(/\n$/, '');
+            if (
+              isValidElement<{ className?: string }>(children) &&
+              typeof children.props.className === 'string' &&
+              children.props.className.includes('summary-inline-code')
+            ) {
+              return <CodeBlockCard code={fallbackCode} />;
+            }
+            return <>{children}</>;
+          },
+          code: ({ className, children }) => {
+            const langMatch = /language-([^\s]+)/.exec(className || '');
+            const text = String(children).replace(/\n$/, '');
+            if (langMatch || text.includes('\n')) {
+              return <CodeBlockCard language={langMatch?.[1]} code={text} />;
+            }
+            return (
+              <code className="summary-inline-code rounded-md border border-[var(--line)] bg-[var(--side)] px-1.5 py-0.5 font-mono text-[0.86em] font-medium text-[#6d28d9] dark:border-white/15 dark:bg-white/10 dark:text-[#c4b5fd]">
+                {children}
+              </code>
+            );
+          },
+        }}
+      >
+        {prepared}
+      </ReactMarkdown>
     </div>
   );
 }

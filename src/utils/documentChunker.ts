@@ -99,6 +99,115 @@ export function stripRepetitiveSlideBoilerplate(segments: ExtractedSegment[]): {
   return { segments: cleanedSegments, removedLinesCount, savedChars };
 }
 
+const STRUCTURAL_OBJECTIVES_TITLE_REGEX =
+  /^(?:obiettivi(?:\s+(?:della\s+lezione|formativi|didattici|del\s+corso|di\s+apprendimento|principali|e\s+prerequisiti))?|learning\s+objectives?|prerequisiti|prerequisites?)(?:\s*\(.*?\))?\s*(?:[:\-–—.]|$)/i;
+
+const STRUCTURAL_AGENDA_TITLE_REGEX =
+  /^(?:sommario(?:\s+(?:e\s+contenuti|della\s+lezione))?|indice(?:\s+(?:della\s+lezione|degli\s+argomenti|dei\s+contenuti|generale))?|agenda|outline|contenuti(?:\s+della\s+lezione)?|programma(?:\s+(?:della\s+lezione|del\s+corso))?|argomenti(?:\s+(?:trattati|della\s+lezione))?|piano\s+della\s+lezione|table\s+of\s+contents|contents|topics)(?:\s*\(.*?\))?\s*(?:[:\-–—.]|$)/i;
+
+const STRUCTURAL_CLOSING_TITLE_REGEX =
+  /^(?:bibliografia(?:\s+e\s+(?:riferimenti|sitografia|fonti))?|riferimenti(?:\s+(?:bibliografici|e\s+fonti))?|references?|fonti|grazie(?:\s+per\s+l['’]?attenzione)?|thank\s+you|domande\??|questions\??|q\s*&\s*a|fine(?:\s+(?:della\s+lezione|presentazione))?)(?:\s*\(.*?\))?\s*(?:[:\-–—.!?]|$)/i;
+
+const STRUCTURAL_COVER_METADATA_REGEX =
+  /\b(?:corso\s+di|dipartimento\s+di|universit[àa]|facolt[àa]|laurea\s+in|prof\.?|docente|a\.a\.|anno\s+accademico|lezione\s+\d+|modulo\s+\d+|capitolo\s+\d+)\b/i;
+
+export function isStructuralSegment(
+  segment: ExtractedSegment,
+  totalSegments: number,
+): boolean {
+  // Never filter tiny documents or slides containing code / high-density technical text
+  if (totalSegments <= 3) return false;
+  if (segment.hasCode || looksLikeCode(segment.text)) return false;
+
+  const trimmedText = segment.text.trim();
+  const title = inferSegmentTitle(segment)
+    .replace(/^[-*•\d.]+\s*/, '')
+    .trim();
+  const lines = trimmedText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const hasTechnicalFormulas =
+    /(?:O\([^)]+\)|=>|<=|>=|!=|===|\bthrow\b|\bcatch\b|\bclass\b)/i.test(trimmedText);
+  if (hasTechnicalFormulas) return false;
+
+  // 1. Explicit structural headings: Objectives, Prerequisites, Agenda/TOC, Bibliography, Closing
+  const isExplicitStructuralTitle =
+    STRUCTURAL_OBJECTIVES_TITLE_REGEX.test(title) ||
+    STRUCTURAL_AGENDA_TITLE_REGEX.test(title) ||
+    STRUCTURAL_CLOSING_TITLE_REGEX.test(title);
+
+  if (isExplicitStructuralTitle && trimmedText.length <= 1200) {
+    return true;
+  }
+
+  // 2. Closing / thank-you slides without substantive body
+  if (
+    lines.length <= 3 &&
+    trimmedText.length <= 140 &&
+    /^(?:grazie(?:\s+per\s+l['’]?attenzione)?|domande\??|thank\s+you|fine\s+(?:della\s+)?lezione)$/i.test(
+      trimmedText.replace(/[.!?]+$/, ''),
+    )
+  ) {
+    return true;
+  }
+
+  // 3. Title/cover or chapter-divider slide without technical prose
+  if (lines.length <= 5 && trimmedText.length <= 240) {
+    const isInitialCover =
+      segment.index <= 1 &&
+      (!segment.imageBase64 || STRUCTURAL_COVER_METADATA_REGEX.test(trimmedText) || lines.length <= 3);
+    const isSectionDivider =
+      !segment.imageBase64 &&
+      /^(?:modulo|capitolo|lezione|parte|sezione|unit[àa])\s+\d+(?:\s*[:\-–—.]|\s|$)/i.test(title) &&
+      lines.length <= 3 &&
+      trimmedText.length <= 140;
+
+    if (isInitialCover || isSectionDivider) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Marks non-didactic meta/structural slides (cover, learning objectives, agenda/TOC,
+ * bibliography, closing slides) with skippedStructural: true at zero AI cost.
+ */
+export function markStructuralSegments(segments: ExtractedSegment[]): {
+  segments: ExtractedSegment[];
+  skippedSlideNumbers: number[];
+} {
+  if (segments.length <= 3) {
+    return { segments, skippedSlideNumbers: [] };
+  }
+
+  const marked = segments.map((seg) =>
+    isStructuralSegment(seg, segments.length)
+      ? { ...seg, skippedStructural: true }
+      : seg.skippedStructural
+        ? { ...seg, skippedStructural: false }
+        : seg,
+  );
+
+  const didacticCount = marked.filter((s) => !s.skippedStructural).length;
+  // Safety net: never discard every segment in a document
+  if (didacticCount === 0) {
+    return {
+      segments: segments.map((s) => (s.skippedStructural ? { ...s, skippedStructural: false } : s)),
+      skippedSlideNumbers: [],
+    };
+  }
+
+  const skippedSlideNumbers = marked
+    .filter((s) => s.skippedStructural)
+    .map((s) => s.pageOrSlide);
+
+  return { segments: marked, skippedSlideNumbers };
+}
+
 export function estimateTextOverlapRatio(textA: string, textB: string): number {
   const tokenize = (s: string): Set<string> => {
     const tokens = s
@@ -199,10 +308,15 @@ export function buildCompactDocumentIndex(
   segments: ExtractedSegment[],
   maxTotalChars = 16_000,
 ): string {
-  if (segments.length === 0) return '';
-  const perLineMax = Math.max(48, Math.floor((maxTotalChars - segments.length) / segments.length));
+  const activeSegments = segments.filter((s) => !s.skippedStructural);
+  const targetSegments = activeSegments.length > 0 ? activeSegments : segments;
+  if (targetSegments.length === 0) return '';
+  const perLineMax = Math.max(
+    48,
+    Math.floor((maxTotalChars - targetSegments.length) / targetSegments.length),
+  );
 
-  const lines = segments.map((seg) => {
+  const lines = targetSegments.map((seg) => {
     const title = inferSegmentTitle(seg).slice(0, Math.max(24, Math.floor(perLineMax * 0.55)));
     const tags: string[] = [];
     if (seg.hasCode || looksLikeCode(seg.text)) tags.push('codice');
@@ -388,7 +502,9 @@ export function buildSemanticMapChunks(
   outlineTopics: OutlineTopic[] = [],
   options: SemanticChunkOptions = {},
 ): DocumentChunk[] {
-  if (segments.length === 0) return [];
+  const nonStructural = segments.filter((s) => !s.skippedStructural);
+  const workingSegments = nonStructural.length > 0 ? nonStructural : segments;
+  if (workingSegments.length === 0) return [];
 
   const maxChars = options.maxCharsPerBlock ?? 6500;
   const maxSegs = options.maxSegmentsPerBlock ?? 12;
@@ -404,7 +520,7 @@ export function buildSemanticMapChunks(
       nums: parseReferencedNumbers(topic.sourceRefs),
     }));
 
-    for (const seg of segments) {
+    for (const seg of workingSegments) {
       const matched = parsedTopicRanges.find((entry) => entry.nums.has(seg.pageOrSlide));
       if (matched) {
         topicAssignments.set(seg.index, matched.topic);
@@ -413,7 +529,7 @@ export function buildSemanticMapChunks(
 
     // Fill any unmapped segments smoothly using nearest assigned neighbor so nothing is orphaned
     let lastAssigned: OutlineTopic | undefined;
-    for (const seg of segments) {
+    for (const seg of workingSegments) {
       const existing = topicAssignments.get(seg.index);
       if (existing) {
         lastAssigned = existing;
@@ -422,8 +538,8 @@ export function buildSemanticMapChunks(
       }
     }
     let nextAssigned: OutlineTopic | undefined;
-    for (let i = segments.length - 1; i >= 0; i--) {
-      const seg = segments[i];
+    for (let i = workingSegments.length - 1; i >= 0; i--) {
+      const seg = workingSegments[i];
       const existing = topicAssignments.get(seg.index);
       if (existing) {
         nextAssigned = existing;
@@ -436,17 +552,17 @@ export function buildSemanticMapChunks(
   const chunks: DocumentChunk[] = [];
   let cursor = 0;
 
-  while (cursor < segments.length) {
-    const firstSeg = segments[cursor];
+  while (cursor < workingSegments.length) {
+    const firstSeg = workingSegments[cursor];
     const picked: ExtractedSegment[] = [firstSeg];
     let lengthAcc = formatSegmentBlock(firstSeg).length;
     let blockHasCode = Boolean(firstSeg.hasCode || looksLikeCode(firstSeg.text));
     const startTopic = topicAssignments.get(firstSeg.index);
     let idx = cursor + 1;
 
-    while (idx < segments.length) {
+    while (idx < workingSegments.length) {
       const prevSeg = picked[picked.length - 1];
-      const candidate = segments[idx];
+      const candidate = workingSegments[idx];
       const candidateTopic = topicAssignments.get(candidate.index);
       const formattedLen = formatSegmentBlock(candidate).length + 2;
       const candidateHasCode = Boolean(candidate.hasCode || looksLikeCode(candidate.text));
@@ -485,8 +601,8 @@ export function buildSemanticMapChunks(
     const assignedTopic = startTopic ?? topicAssignments.get(first.index);
     const chunkNumber = chunks.length + 1;
 
-    const prevSeg = first.index > 0 ? segments[first.index - 1] : undefined;
-    const nextSeg = last.index + 1 < segments.length ? segments[last.index + 1] : undefined;
+    const prevSeg = cursor > 0 ? workingSegments[cursor - 1] : undefined;
+    const nextSeg = idx < workingSegments.length ? workingSegments[idx] : undefined;
     const prevTopic = prevSeg ? topicAssignments.get(prevSeg.index) : undefined;
     const nextTopic = nextSeg ? topicAssignments.get(nextSeg.index) : undefined;
     const codeContinuity =

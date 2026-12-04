@@ -109,7 +109,8 @@ test('buildProviderChainFromEnv honors AI_PROVIDER_ORDER, role models, and ignor
   assert.equal(fastChain[1].model, 'gemini-4-hydrogen');
   assert.equal(fastChain[2].model, 'openai/gpt-oss-20b');
   assert.ok(fastChain.some((t) => t.model === 'gemini-3.8-flash'));
-  assert.ok(fastChain.some((t) => t.model === 'gemini-2.5-flash'));
+  assert.ok(fastChain.some((t) => t.model === 'gemini-3.5-flash-lite'));
+  assert.ok(!fastChain.some((t) => t.model === 'gemini-2.5-flash'));
 
   const capableChain = buildProviderChainFromEnv(
     {
