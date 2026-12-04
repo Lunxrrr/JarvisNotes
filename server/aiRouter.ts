@@ -28,6 +28,7 @@ export type AiCallRequest = {
   geminiSchema?: Record<string, unknown>;
   timeoutMs?: number;
   totalBudgetMs?: number;
+  hedgedAfterMs?: number;
   taskRole?: AiTaskRole;
 };
 
@@ -76,6 +77,47 @@ type ProviderCooldownState = {
   cooldownUntil: number;
   disabledReason?: string;
 };
+
+export type ProviderHealthState = {
+  avgLatencyMs: number;
+  successCount: number;
+  failureCount: number;
+  lastUsedAt: number;
+};
+
+export type TargetTokenLimits = {
+  maxContextTokens: number;
+  safeTpmTokens: number;
+};
+
+export function estimatePromptTokens(request: Pick<AiCallRequest, 'systemInstruction' | 'prompt' | 'images'>): number {
+  const textChars = (request.systemInstruction?.length ?? 0) + (request.prompt?.length ?? 0);
+  const imageTokens = (request.images?.length ?? 0) * 260;
+  return Math.max(1, Math.ceil(textChars / 3.5) + imageTokens);
+}
+
+export function getTargetTokenLimits(target: Pick<ProviderTarget, 'id' | 'model' | 'kind'>): TargetTokenLimits {
+  const m = target.model.toLowerCase();
+  if (target.kind === 'gemini' || m.startsWith('gemini')) {
+    return { maxContextTokens: 900_000, safeTpmTokens: 180_000 };
+  }
+  if (target.id.startsWith('groq') || target.id === 'groq') {
+    if (m.includes('llama-3.3-70b')) {
+      return { maxContextTokens: 120_000, safeTpmTokens: 5_200 };
+    }
+    return { maxContextTokens: 120_000, safeTpmTokens: 8_500 };
+  }
+  if (target.id.startsWith('cerebras')) {
+    return { maxContextTokens: 65_000, safeTpmTokens: 28_000 };
+  }
+  if (target.id.startsWith('openrouter')) {
+    return { maxContextTokens: 120_000, safeTpmTokens: 45_000 };
+  }
+  if (target.id.startsWith('mistral')) {
+    return { maxContextTokens: 32_000, safeTpmTokens: 20_000 };
+  }
+  return { maxContextTokens: 120_000, safeTpmTokens: 40_000 };
+}
 
 type RawInvokeOutput = {
   text: string;
@@ -174,6 +216,13 @@ function isValidHttpUrl(value: string | undefined): value is string {
   } catch {
     return false;
   }
+}
+
+export function getProviderFamily(id: string): string {
+  for (const family of ['gemini', 'groq', 'openrouter', 'cerebras', 'mistral', 'custom']) {
+    if (id === family || id.startsWith(`${family}-`)) return family;
+  }
+  return id;
 }
 
 export function buildProviderChainFromEnv(
@@ -566,6 +615,7 @@ async function invokeOpenAiCompatProvider(
 
 export class AiRouter {
   private readonly cooldowns = new Map<string, ProviderCooldownState>();
+  private readonly health = new Map<string, ProviderHealthState>();
   private readonly invoker: (
     target: ProviderTarget,
     req: AiCallRequest,
@@ -594,7 +644,24 @@ export class AiRouter {
     return fresh;
   }
 
+  private getHealth(id: string): ProviderHealthState {
+    const existing = this.health.get(id);
+    if (existing) return existing;
+    const fresh: ProviderHealthState = {
+      avgLatencyMs: 0,
+      successCount: 0,
+      failureCount: 0,
+      lastUsedAt: 0,
+    };
+    this.health.set(id, fresh);
+    return fresh;
+  }
+
   private recordFailure(id: string, err: ProviderFailureError): void {
+    const h = this.getHealth(id);
+    h.failureCount += 1;
+    h.lastUsedAt = Date.now();
+
     const state = this.getCooldown(id);
     state.failures += 1;
     if (err.kind === 'config') {
@@ -615,8 +682,43 @@ export class AiRouter {
     state.cooldownUntil = Date.now() + backoff;
   }
 
-  private recordSuccess(id: string): void {
+  private recordSuccess(id: string, latencyMs: number): void {
     this.cooldowns.set(id, { failures: 0, cooldownUntil: 0 });
+    const h = this.getHealth(id);
+    const boundedLatency = Math.max(10, latencyMs);
+    h.avgLatencyMs =
+      h.avgLatencyMs === 0 ? boundedLatency : Math.round(h.avgLatencyMs * 0.65 + boundedLatency * 0.35);
+    h.successCount += 1;
+    h.lastUsedAt = Date.now();
+  }
+
+  getHealthSnapshot(): Record<string, ProviderHealthState> {
+    return Object.fromEntries(this.health.entries());
+  }
+
+  private orderCandidates(candidates: ProviderTarget[], estimatedTokens: number): ProviderTarget[] {
+    // 1. Prioritize targets whose free-tier TPM budget comfortably covers this payload
+    const tpmFitting = candidates.filter(
+      (t) => getTargetTokenLimits(t).safeTpmTokens >= estimatedTokens,
+    );
+    const tpmTight = candidates.filter(
+      (t) => getTargetTokenLimits(t).safeTpmTokens < estimatedTokens,
+    );
+    const pool = tpmFitting.length > 0 ? [...tpmFitting, ...tpmTight] : [...candidates];
+
+    // 2. Keep pristine order when no health/latency signal differentiates targets;
+    //    demote targets with recent failures or severe slowness (> 12s EWMA)
+    return pool
+      .map((target, idx) => {
+        const h = this.getHealth(target.id);
+        const total = h.successCount + h.failureCount;
+        const failureRatio = total > 0 ? h.failureCount / total : 0;
+        const latencyPenalty = h.avgLatencyMs > 12_000 ? 2 : h.avgLatencyMs > 6_000 ? 0.5 : 0;
+        const penalty = failureRatio * 5 + latencyPenalty;
+        return { target, idx, penalty };
+      })
+      .sort((a, b) => a.penalty - b.penalty || a.idx - b.idx)
+      .map((entry) => entry.target);
   }
 
   async generate(request: AiCallRequest): Promise<AiCallResult> {
@@ -631,17 +733,31 @@ export class AiRouter {
 
     const now = Date.now();
     const readyTargets = chain.filter((t) => this.getCooldown(t.id).cooldownUntil <= now);
-    const candidates =
+    const activeCandidates =
       readyTargets.length > 0
         ? readyTargets
         : chain.filter((t) => !this.getCooldown(t.id).disabledReason);
 
-    if (candidates.length === 0) {
+    if (activeCandidates.length === 0) {
       throw new ProviderFailureError(
         'Configurazione API non valida: verifica le chiavi dei provider nelle impostazioni del server.',
         'config',
       );
     }
+
+    const estimatedTokens = estimatePromptTokens(request);
+    const contextCapable = activeCandidates.filter(
+      (t) => getTargetTokenLimits(t).maxContextTokens >= estimatedTokens,
+    );
+    if (contextCapable.length === 0) {
+      throw new ProviderFailureError(
+        `Il blocco supera la finestra di contesto massima (${estimatedTokens} token stimati) e verrà suddiviso automaticamente.`,
+        'context_limit',
+        413,
+      );
+    }
+
+    const candidates = this.orderCandidates(contextCapable, estimatedTokens);
 
     const primaryId = chain[0].id;
     const deadline = Date.now() + (request.totalBudgetMs ?? 48_000);
@@ -653,6 +769,68 @@ export class AiRouter {
     const diagnostics: string[] = [];
     let retries = 0;
     let fallbacks = 0;
+
+    // Optional hedged request on Phase 1 ('analyze'): if candidate[0] stalls beyond hedgedAfterMs, race candidate[1]
+    if (
+      request.hedgedAfterMs &&
+      request.hedgedAfterMs > 0 &&
+      candidates.length >= 2 &&
+      deadline - Date.now() > request.hedgedAfterMs + 4000
+    ) {
+      const first = candidates[0];
+      const firstFamily = getProviderFamily(first.id);
+      const second = candidates.find(
+        (c, idx) => idx > 0 && getProviderFamily(c.id) !== firstFamily,
+      );
+      if (second) {
+        const hedgeOutcome = await this.tryHedgedPair(
+          first,
+          second,
+          request,
+          deadline,
+          request.hedgedAfterMs,
+        );
+        if (hedgeOutcome.winner) {
+          const { target: winTarget, out, latencyMs, hedgedFallback } = hedgeOutcome.winner;
+          this.recordSuccess(winTarget.id, latencyMs);
+          const fallbackUsed = winTarget.id !== primaryId || hedgedFallback;
+          return {
+            text: out.text,
+            providerId: winTarget.id,
+            providerLabel: winTarget.label,
+            model: winTarget.model,
+            fallbackUsed,
+            fallbackNotice: fallbackUsed
+              ? `Elaborazione proseguita automaticamente con un modello alternativo (${winTarget.label} · ${winTarget.model}).`
+              : undefined,
+            tokensInput: out.tokensInput,
+            tokensOutput: out.tokensOutput,
+            totalTokens: out.totalTokens,
+            retries,
+            fallbacks: hedgedFallback ? 1 : 0,
+          };
+        }
+        // Record failures from hedged pair and continue with remaining candidates if any
+        for (const hf of hedgeOutcome.failures) {
+          lastError = hf.err;
+          diagnostics.push(`${hf.target.model}: ${hf.err.status ?? hf.err.kind}`);
+          if (hf.err.kind === 'quota' || hf.err.kind === 'rate_limit') sawQuotaOrRate = true;
+          else if (hf.err.kind === 'config') {
+            sawConfigError = true;
+            sawNonQuotaFailure = true;
+          } else if (hf.err.kind === 'context_limit') {
+            sawContextLimit = true;
+            sawNonQuotaFailure = true;
+          } else {
+            sawNonQuotaFailure = true;
+          }
+          this.recordFailure(hf.target.id, hf.err);
+        }
+        const attemptedIds = new Set([first.id, second.id]);
+        candidates.splice(0, candidates.length, ...candidates.filter((c) => !attemptedIds.has(c.id)));
+        fallbacks += hedgeOutcome.failures.length;
+      }
+    }
 
     for (let targetIdx = 0; targetIdx < candidates.length; targetIdx++) {
       if (Date.now() + 3500 > deadline) break;
@@ -674,6 +852,7 @@ export class AiRouter {
           Math.min(request.timeoutMs ?? 45_000, remainingMs - 1000),
         );
 
+        const callStartedAt = Date.now();
         try {
           const rawOut = await this.invoker(target, {
             ...request,
@@ -684,7 +863,7 @@ export class AiRouter {
               ? { text: rawOut, tokensInput: 0, tokensOutput: 0, totalTokens: 0 }
               : rawOut;
 
-          this.recordSuccess(target.id);
+          this.recordSuccess(target.id, Date.now() - callStartedAt);
           const fallbackUsed = target.id !== primaryId || fallbacks > 0;
           return {
             text: normalized.text,
@@ -796,6 +975,96 @@ export class AiRouter {
       `I servizi AI sono temporaneamente non disponibili. I progressi salvati sono stati conservati: riprova tra qualche istante.${detailSuffix}`,
       'transient',
     );
+  }
+
+  private async tryHedgedPair(
+    first: ProviderTarget,
+    second: ProviderTarget,
+    request: AiCallRequest,
+    deadline: number,
+    hedgedAfterMs: number,
+  ): Promise<{
+    winner?: {
+      target: ProviderTarget;
+      out: RawInvokeOutput;
+      latencyMs: number;
+      hedgedFallback: boolean;
+    };
+    failures: Array<{ target: ProviderTarget; err: ProviderFailureError }>;
+  }> {
+    const failures: Array<{ target: ProviderTarget; err: ProviderFailureError }> = [];
+    const invokeOne = async (
+      target: ProviderTarget,
+      hedgedFallback: boolean,
+    ): Promise<{
+      target: ProviderTarget;
+      out: RawInvokeOutput;
+      latencyMs: number;
+      hedgedFallback: boolean;
+    }> => {
+      const started = Date.now();
+      const remainingMs = deadline - started;
+      const timeoutMs = Math.max(3000, Math.min(request.timeoutMs ?? 45_000, remainingMs - 1000));
+      const rawOut = await this.invoker(target, { ...request, timeoutMs });
+      const out: RawInvokeOutput =
+        typeof rawOut === 'string'
+          ? { text: rawOut, tokensInput: 0, tokensOutput: 0, totalTokens: 0 }
+          : rawOut;
+      return { target, out, latencyMs: Date.now() - started, hedgedFallback };
+    };
+
+    const toFailure = (err: unknown): ProviderFailureError =>
+      err instanceof ProviderFailureError
+        ? err
+        : new ProviderFailureError(err instanceof Error ? err.message : String(err), 'transient');
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let secondStarted = false;
+      let pending = 1;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const finishIfExhausted = () => {
+        if (!settled && pending === 0) {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          resolve({ failures });
+        }
+      };
+
+      const launch = (target: ProviderTarget, hedgedFallback: boolean) => {
+        invokeOne(target, hedgedFallback)
+          .then((win) => {
+            if (!settled) {
+              settled = true;
+              if (timer) clearTimeout(timer);
+              resolve({ winner: win, failures });
+            }
+          })
+          .catch((err: unknown) => {
+            failures.push({ target, err: toFailure(err) });
+            pending -= 1;
+            if (!settled && !secondStarted && deadline - Date.now() > 4000) {
+              secondStarted = true;
+              pending += 1;
+              if (timer) clearTimeout(timer);
+              launch(second, true);
+              return;
+            }
+            finishIfExhausted();
+          });
+      };
+
+      timer = setTimeout(() => {
+        if (!settled && !secondStarted && deadline - Date.now() > 4000) {
+          secondStarted = true;
+          pending += 1;
+          launch(second, true);
+        }
+      }, hedgedAfterMs);
+
+      launch(first, false);
+    });
   }
 }
 

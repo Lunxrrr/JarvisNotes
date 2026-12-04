@@ -1,6 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { GoogleGenAI, Type } from '@google/genai';
-import { defaultAiRouter, ProviderFailureError, type AiImagePart } from './aiRouter.js';
+import {
+  buildProviderChainFromEnv,
+  defaultAiRouter,
+  getProviderFamily,
+  ProviderFailureError,
+  type AiImagePart,
+} from './aiRouter.js';
 import {
   buildPhaseAPrompt,
   buildPhaseBPrompt,
@@ -257,10 +263,18 @@ export async function resolveAuthenticatedUserId(
   return localUid;
 }
 
+export function countActiveProviderFamilies(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const chain = buildProviderChainFromEnv(env, 'long_context');
+  return new Set(chain.map((t) => getProviderFamily(t.id))).size;
+}
+
 export function handleHealth(_req: ApiRequest, res: ApiResponse): void {
   sendJson(res, 200, {
     ok: true,
     mode: hasServerSupabaseConfig() ? 'cloud' : 'local',
+    activeProvidersCount: countActiveProviderFamilies(),
   });
 }
 
@@ -575,6 +589,7 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
         geminiSchema: PHASE_A_SCHEMA,
         timeoutMs: 26_000,
         totalBudgetMs: 46_000,
+        hedgedAfterMs: 5_500,
       });
 
       let parsed: Record<string, unknown>;

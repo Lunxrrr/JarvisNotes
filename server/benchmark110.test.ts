@@ -259,3 +259,33 @@ test('110-slide Java Exceptions deck: compact index covers 100% slides and Map-R
   });
   assert.equal(splitQueue.completed.filter((c) => c.result === 'done').length, 2);
 });
+
+test('Adaptive AIMD queue scales up on successes and halves concurrency on 429 rate limits', async () => {
+  const items = Array.from({ length: 10 }, (_, i) => i + 1);
+  let throttledOnce = false;
+
+  const res = await runConcurrentQueue(
+    items,
+    {
+      minConcurrency: 1,
+      initialConcurrency: 2,
+      maxConcurrency: 4,
+      increaseAfterSuccesses: 2,
+    },
+    async (item, control) => {
+      await new Promise((r) => setTimeout(r, 10));
+      if (item === 5 && !throttledOnce) {
+        throttledOnce = true;
+        control.reportRateLimit(25);
+        control.enqueue(item);
+        return 'requeued';
+      }
+      control.reportSuccess();
+      return 'ok';
+    },
+  );
+
+  assert.ok(res.peakConcurrency >= 3);
+  assert.equal(res.failed.length, 0);
+  assert.equal(res.completed.filter((c) => c.result === 'ok').length, 10);
+});

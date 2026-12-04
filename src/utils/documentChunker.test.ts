@@ -4,9 +4,12 @@ import {
   buildCompactDocumentIndex,
   buildContextChunks,
   buildSemanticMapChunks,
+  estimateTextOverlapRatio,
+  estimateTokenCount,
   extractStructuredSlideText,
   selectRelevantChunksForTopic,
   splitChunkIntoSmallerBlocks,
+  stripRepetitiveSlideBoilerplate,
 } from './documentChunker';
 import type { ExtractedSegment, OutlineTopic } from './summaryTypes';
 
@@ -77,6 +80,7 @@ test('buildSemanticMapChunks groups by outline macro-topic and keeps adjacent ex
   const chunks = buildSemanticMapChunks(segments, outline, { maxCharsPerBlock: 2500 });
   assert.ok(chunks[0].slideNumbers.includes(1));
   assert.ok(chunks[0].slideNumbers.includes(2));
+  assert.ok(chunks[0].nextContext?.includes('Esempio e Finally'));
   const covered = new Set(chunks.flatMap((c) => c.slideNumbers));
   assert.deepEqual([...covered], [1, 2, 3]);
 });
@@ -110,4 +114,28 @@ test('buildContextChunks and selectRelevantChunksForTopic remain backwards compa
   const coveredSlides = new Set(picked.flatMap((c) => c.segments.map((s) => s.pageOrSlide)));
   assert.ok(coveredSlides.has(9));
   assert.ok(coveredSlides.has(10));
+});
+
+test('stripRepetitiveSlideBoilerplate removes repeated headers/footers and page numbers without harming Java code', () => {
+  const segments: ExtractedSegment[] = Array.from({ length: 5 }, (_, i) => ({
+    index: i,
+    label: `Slide ${i + 1}`,
+    pageOrSlide: i + 1,
+    text: [
+      'Corso di Programmazione II - Università',
+      `Contenuto reale slide ${i + 1}`,
+      'try { throw new RuntimeException(); } catch (RuntimeException e) {}',
+      `Pagina ${i + 1} / 5`,
+      '© Dipartimento di Informatica',
+    ].join('\n'),
+  }));
+
+  const cleaned = stripRepetitiveSlideBoilerplate(segments);
+  assert.ok(cleaned.removedLinesCount >= 15);
+  assert.ok(cleaned.savedChars > 200);
+  assert.ok(!cleaned.segments[0].text.includes('Corso di Programmazione II - Università'));
+  assert.ok(!cleaned.segments[0].text.includes('Pagina 1 / 5'));
+  assert.ok(cleaned.segments[0].text.includes('throw new RuntimeException()'));
+  assert.ok(estimateTokenCount(cleaned.segments[0].text) > 10);
+  assert.ok(estimateTextOverlapRatio('Try catch finally Java', 'Finally try block') > 0);
 });

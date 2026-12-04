@@ -2,8 +2,10 @@ import { runConcurrentQueue } from '../utils/concurrencyQueue';
 import {
   buildCompactDocumentIndex,
   buildSemanticMapChunks,
+  estimateTextOverlapRatio,
   parseReferencedNumbers,
   splitChunkIntoSmallerBlocks,
+  stripRepetitiveSlideBoilerplate,
 } from '../utils/documentChunker';
 import { extractFullDocumentForSummary } from '../utils/fileContent';
 import type {
@@ -121,7 +123,10 @@ export async function fetchDocumentSummary(
   return localFound;
 }
 
-export async function saveDocumentSummary(record: DocumentSummaryRecord): Promise<void> {
+export async function saveDocumentSummary(
+  record: DocumentSummaryRecord,
+  options?: { localOnly?: boolean },
+): Promise<void> {
   const updated: DocumentSummaryRecord = {
     ...record,
     updatedAt: new Date().toISOString(),
@@ -130,6 +135,8 @@ export async function saveDocumentSummary(record: DocumentSummaryRecord): Promis
   const localMap = readLocalSummaries(record.userId);
   localMap[record.documentId] = updated;
   writeLocalSummaries(record.userId, localMap);
+
+  if (options?.localOnly) return;
 
   if (supabase) {
     const baseRow = {
@@ -173,6 +180,21 @@ export async function saveDocumentSummary(record: DocumentSummaryRecord): Promis
       // Keep local persistence intact if Supabase table isn't provisioned
     }
   }
+}
+
+async function fetchActiveProvidersHint(): Promise<number> {
+  if (typeof fetch !== 'function') return 2;
+  try {
+    const res = await fetch('/api/health', { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return 2;
+    const data = (await res.json()) as { activeProvidersCount?: number };
+    if (typeof data.activeProvidersCount === 'number' && data.activeProvidersCount >= 1) {
+      return Math.min(4, Math.max(1, Math.floor(data.activeProvidersCount)));
+    }
+  } catch {
+    // Ignore network probe failures and keep conservative default
+  }
+  return 2;
 }
 
 export function upsertSectionDeduplicated(
@@ -514,15 +536,64 @@ export async function generateOrResumeSummary(
           updatedAt: nowIso,
         };
 
-  // Serialize checkpoint writes so concurrent Map workers never clobber each other
+  const activeProvidersHint =
+    params.concurrency !== undefined ? concurrencyLimit : await fetchActiveProvidersHint();
+  const adaptiveMax = Math.max(concurrencyLimit, Math.min(4, activeProvidersHint));
+  const adaptiveInitial =
+    params.concurrency !== undefined ? concurrencyLimit : Math.min(adaptiveMax, activeProvidersHint >= 3 ? 3 : 2);
+  metrics.concurrencyLimit = adaptiveMax;
+
+  // Instant localStorage checkpoints + coalesced/debounced Supabase DB flushes to reduce write traffic
   let persistChain = Promise.resolve();
-  const enqueueSave = (snapshot: DocumentSummaryRecord) => {
+  let lastSupabaseFlushAt = 0;
+  let pendingSupabaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingSnapshot: DocumentSummaryRecord | null = null;
+
+  const flushSupabaseSnapshot = (snapshot: DocumentSummaryRecord) => {
     if (skipPersistence) return Promise.resolve();
+    lastSupabaseFlushAt = Date.now();
+    pendingSnapshot = null;
     persistChain = persistChain.then(() => saveDocumentSummary(snapshot)).catch(() => {});
     return persistChain;
   };
 
-  const emit = async (statusLabel: string, persist = true) => {
+  const enqueueSave = (snapshot: DocumentSummaryRecord, immediate = false) => {
+    if (skipPersistence) return Promise.resolve();
+    if (immediate) {
+      if (pendingSupabaseTimer) {
+        clearTimeout(pendingSupabaseTimer);
+        pendingSupabaseTimer = undefined;
+      }
+      return flushSupabaseSnapshot(snapshot);
+    }
+
+    // Immediate local cache write, debounced remote Supabase flush (every 2.4s)
+    pendingSnapshot = snapshot;
+    persistChain = persistChain
+      .then(() => saveDocumentSummary(snapshot, { localOnly: true }))
+      .catch(() => {});
+
+    const elapsed = Date.now() - lastSupabaseFlushAt;
+    if (elapsed >= 2400) {
+      if (pendingSupabaseTimer) {
+        clearTimeout(pendingSupabaseTimer);
+        pendingSupabaseTimer = undefined;
+      }
+      return flushSupabaseSnapshot(snapshot);
+    }
+
+    if (!pendingSupabaseTimer) {
+      pendingSupabaseTimer = setTimeout(() => {
+        pendingSupabaseTimer = undefined;
+        if (pendingSnapshot) {
+          void flushSupabaseSnapshot(pendingSnapshot);
+        }
+      }, 2400 - elapsed);
+    }
+    return persistChain;
+  };
+
+  const emit = async (statusLabel: string, persist = true, immediatePersist = false) => {
     const blocks = record.blocks ?? [];
     record = {
       ...record,
@@ -530,7 +601,7 @@ export async function generateOrResumeSummary(
       updatedAt: new Date().toISOString(),
     };
     if (persist) {
-      await enqueueSave(record);
+      await enqueueSave(record, immediatePersist);
     }
     onUpdate({ record, statusLabel });
   };
@@ -550,7 +621,7 @@ export async function generateOrResumeSummary(
   };
 
   try {
-    await emit('Estrazione unica del testo e costruzione dell’indice…', false);
+    await emit('Estrazione unica del testo e pulizia intestazioni ripetitive…', false);
 
     let extracted = extractedOverride;
     if (!extracted) {
@@ -559,6 +630,11 @@ export async function generateOrResumeSummary(
         throw new Error('Impossibile recuperare il file originale dallo spazio di archiviazione.');
       }
       extracted = await extractFullDocumentForSummary(blob, item.name, item.mime || '');
+    }
+
+    const cleanedExtraction = stripRepetitiveSlideBoilerplate(extracted.segments);
+    if (cleanedExtraction.savedChars > 0) {
+      extracted = { ...extracted, segments: cleanedExtraction.segments };
     }
 
     record.documentKind = extracted.kind;
@@ -601,7 +677,7 @@ export async function generateOrResumeSummary(
       record.title = phaseAResp.result.lessonTitle || record.title;
       record.outline = phaseAResp.result.macroTopics;
       record.illegibleNotes = phaseAResp.result.illegibleNotes;
-      await emit('Struttura dei macroargomenti identificata.');
+      await emit('Struttura dei macroargomenti identificata.', true, true);
     }
 
     // Build semantic code-safe Map blocks once and preserve any already-completed checkpoints
@@ -644,14 +720,21 @@ export async function generateOrResumeSummary(
     if (targetBlocks.length > 0) {
       record.currentPhase = 'elaborating';
       await emit(
-        `Fase 2/4 · Elaborazione parallela (${concurrencyLimit} worker) dei blocchi…`,
+        `Fase 2/4 · Elaborazione adattiva (${adaptiveInitial}–${adaptiveMax} worker AIMD) dei blocchi…`,
       );
 
       const outlineById = new Map(record.outline.map((t) => [t.id, t]));
 
-      await runConcurrentQueue<SummaryBlockState, void>(
+      const queueResult = await runConcurrentQueue<SummaryBlockState, void>(
         targetBlocks,
-        concurrencyLimit,
+        params.concurrency !== undefined
+          ? concurrencyLimit
+          : {
+              minConcurrency: 1,
+              initialConcurrency: adaptiveInitial,
+              maxConcurrency: adaptiveMax,
+              increaseAfterSuccesses: 2,
+            },
         async (blk, control) => {
           const chunk = chunkMap.get(blk.id);
           if (!chunk) {
@@ -705,6 +788,9 @@ export async function generateOrResumeSummary(
             try {
               resp = await runBlockCall(chunk, Boolean(retryOnlyBlockId));
             } catch (firstErr: unknown) {
+              if (firstErr instanceof SummaryApiError && firstErr.status === 429) {
+                control.reportRateLimit(1500);
+              }
               // 1. Context limit exceeded -> automatically split block into smaller sub-blocks
               if (
                 firstErr instanceof SummaryApiError &&
@@ -745,6 +831,7 @@ export async function generateOrResumeSummary(
               resp = await runBlockCall(chunk, true);
             }
 
+            control.reportSuccess();
             recordApiMetrics(resp);
             const section: SummarySection = {
               id: blk.section?.id || crypto.randomUUID(),
@@ -773,6 +860,9 @@ export async function generateOrResumeSummary(
             const totalCount = (record.blocks ?? []).length;
             await emit(`Completati ${doneCount}/${totalCount} blocchi…`);
           } catch (blockErr: unknown) {
+            if (blockErr instanceof SummaryApiError && blockErr.status === 429) {
+              control.reportRateLimit(2000);
+            }
             // Isolate failure cleanly so other blocks finish uninterrupted!
             blk.status = 'fatal_error';
             blk.lastError =
@@ -783,6 +873,7 @@ export async function generateOrResumeSummary(
           }
         },
       );
+      metrics.concurrencyLimit = queueResult.peakConcurrency;
     }
 
     const finalBlocks = record.blocks ?? [];
@@ -799,59 +890,80 @@ export async function generateOrResumeSummary(
       throw new Error(firstErr);
     }
 
-    // Stage 3 — Single Reduce Consolidation (runs when all or most blocks are available and not yet consolidated)
+    // Stage 3 — Conditional Reduce Consolidation (skip AI call on small/low-overlap documents)
     if (record.sections.length > 0 && (!record.consolidationNotes || retryOnlyBlockId)) {
-      record.currentPhase = 'consolidating';
-      await emit('Fase 3/4 · Consolidamento finale (Reduce) e collegamenti tra argomenti…');
-      try {
-        const phaseCResp = await phaseCaller<{
-          consolidationNotes: string;
-          refinedSections: Array<{ topicId: string; content: string }>;
-        }>({
-          userId,
-          phase: 'consolidate',
-          lessonTitle: record.title,
-          sections: record.sections.map((s) => ({
-            topicId: s.blockId || s.topicId,
-            title: s.title,
-            content: s.content,
-          })),
-        });
+      let maxAdjacentOverlap = 0;
+      for (let i = 0; i < record.sections.length - 1; i++) {
+        maxAdjacentOverlap = Math.max(
+          maxAdjacentOverlap,
+          estimateTextOverlapRatio(record.sections[i].content, record.sections[i + 1].content),
+        );
+      }
 
-        recordApiMetrics(phaseCResp);
+      const needsAiConsolidation =
+        record.sections.length >= 4 ||
+        (record.sections.length === 3 && maxAdjacentOverlap >= 0.18);
+
+      if (!needsAiConsolidation) {
+        const progression = record.sections
+          .map((s, idx) => `${idx + 1}. ${s.title}${s.sourceRefs.length > 0 ? ` (${s.sourceRefs[0]})` : ''}`)
+          .join(' → ');
         record.consolidationNotes =
-          phaseCResp.result.consolidationNotes ||
-          'I macroargomenti seguono la progressione logica del documento originale.';
+          record.sections.length <= 1
+            ? 'Documento sintetizzato in un’unica sezione coerente senza sovrapposizioni.'
+            : `Percorso logico tra le sezioni: ${progression}.`;
+      } else {
+        record.currentPhase = 'consolidating';
+        await emit('Fase 3/4 · Consolidamento finale (Reduce) e collegamenti tra argomenti…');
+        try {
+          const phaseCResp = await phaseCaller<{
+            consolidationNotes: string;
+            refinedSections: Array<{ topicId: string; content: string }>;
+          }>({
+            userId,
+            phase: 'consolidate',
+            lessonTitle: record.title,
+            sections: record.sections.map((s) => ({
+              topicId: s.blockId || s.topicId,
+              title: s.title,
+              content: s.content,
+            })),
+          });
 
-        if (Array.isArray(phaseCResp.result.refinedSections)) {
-          for (const refined of phaseCResp.result.refinedSections) {
-            if (refined.content && refined.content.trim().length > 160) {
-              const target = record.sections.find(
-                (s) => s.blockId === refined.topicId || s.topicId === refined.topicId,
-              );
-              if (target) {
-                record.sections = upsertSectionDeduplicated(record.sections, {
-                  ...target,
-                  content: refined.content.trim(),
-                  updatedAt: new Date().toISOString(),
-                });
+          recordApiMetrics(phaseCResp);
+          record.consolidationNotes =
+            phaseCResp.result.consolidationNotes ||
+            'I macroargomenti seguono la progressione logica del documento originale.';
+
+          if (Array.isArray(phaseCResp.result.refinedSections)) {
+            for (const refined of phaseCResp.result.refinedSections) {
+              if (refined.content && refined.content.trim().length > 160) {
+                const target = record.sections.find(
+                  (s) => s.blockId === refined.topicId || s.topicId === refined.topicId,
+                );
+                if (target) {
+                  record.sections = upsertSectionDeduplicated(record.sections, {
+                    ...target,
+                    content: refined.content.trim(),
+                    updatedAt: new Date().toISOString(),
+                  });
+                }
               }
             }
           }
-        }
-        await emit('Consolidamento finale completato.');
-      } catch {
-        // Non-blocking: preserve all completed Map sections even if Reduce hits a transient glitch
-        if (!record.consolidationNotes) {
-          record.consolidationNotes =
-            'Le sezioni mantengono l’ordine logico e tecnico del documento originale.';
+          await emit('Consolidamento finale completato.');
+        } catch {
+          if (!record.consolidationNotes) {
+            record.consolidationNotes =
+              'Le sezioni mantengono l’ordine logico e tecnico del documento originale.';
+          }
         }
       }
     }
 
-    // Stage 4 — Targeted Verification & Coverage Audit
+    // Stage 4 — 100% Deterministic Coverage & Compression Audit (AI audit runs ONLY on anomalies)
     record.currentPhase = 'verifying';
-    await emit('Fase 4/4 · Verifica finale della copertura…');
+    await emit('Fase 4/4 · Verifica deterministica della copertura…', false);
 
     const coveredUnits = new Set(
       finalBlocks
@@ -862,21 +974,38 @@ export async function generateOrResumeSummary(
       .map((s) => s.pageOrSlide)
       .filter((n) => !coveredUnits.has(n));
 
+    const anomalyWarnings: string[] = [];
+    for (const blk of finalBlocks) {
+      if (blk.status !== 'completed' || !blk.section) continue;
+      const chunk = chunkMap.get(blk.id);
+      const rawLen = chunk?.text.trim().length ?? 0;
+      const outLen = blk.section.content.trim().length;
+      if (rawLen >= 500 && outLen < Math.max(130, Math.round(rawLen * 0.12))) {
+        anomalyWarnings.push(
+          `Sezione "${blk.title}" (${blk.rangeLabel}) molto sintetica rispetto al contenuto sorgente (${outLen} vs ${rawLen} caratteri).`,
+        );
+      }
+    }
+
     let verification: VerificationReport = {
       checked: true,
-      complete: failedBlocks.length === 0 && missingUnits.length === 0,
+      complete: failedBlocks.length === 0 && missingUnits.length === 0 && anomalyWarnings.length === 0,
       missingTopics: failedBlocks.map((b) => `${b.title} (${b.rangeLabel})`),
-      warnings:
-        missingUnits.length > 0
+      warnings: [
+        ...(missingUnits.length > 0
           ? [`Unità non ancora coperte: ${missingUnits.slice(0, 12).join(', ')}`]
-          : [],
+          : []),
+        ...anomalyWarnings,
+      ],
       notes:
-        failedBlocks.length === 0
-          ? `Tutti i ${finalBlocks.length} blocchi (${coveredUnits.size}/${extracted.segments.length} unità) sono stati elaborati e verificati.`
-          : `Completati ${completedCount} blocchi su ${finalBlocks.length}. ${failedBlocks.length} sezioni richiedono un nuovo tentativo mirato.`,
+        failedBlocks.length === 0 && missingUnits.length === 0 && anomalyWarnings.length === 0
+          ? `Verifica deterministica superata: tutti i ${finalBlocks.length} blocchi (${coveredUnits.size}/${extracted.segments.length} unità) coperti.`
+          : `Completati ${completedCount} blocchi su ${finalBlocks.length}. Rilevate ${failedBlocks.length + missingUnits.length + anomalyWarnings.length} anomalie da verificare.`,
     };
 
-    if (failedBlocks.length === 0) {
+    const requiresAiVerify =
+      failedBlocks.length === 0 && (missingUnits.length > 0 || anomalyWarnings.length > 0);
+    if (requiresAiVerify) {
       try {
         const phaseDResp = await phaseCaller<VerificationReport>({
           userId,
@@ -892,7 +1021,7 @@ export async function generateOrResumeSummary(
           warnings: [...verification.warnings, ...(phaseDResp.result.warnings || [])],
         };
       } catch {
-        // Keep programmatic verification report cleanly if optional Phase D audit times out
+        // Keep deterministic verification report if anomaly AI audit times out
       }
     }
 
@@ -908,6 +1037,8 @@ export async function generateOrResumeSummary(
       failedBlocks.length > 0
         ? 'Riassunto salvato parzialmente: riprova la sezione in errore.'
         : 'Riassunto completato e salvato.',
+      true,
+      true,
     );
     return record;
   } catch (err: unknown) {
@@ -918,7 +1049,7 @@ export async function generateOrResumeSummary(
     record.status =
       record.sections.length > 0 || record.outline.length > 0 ? 'partial' : 'error';
     record.errorMessage = message;
-    await emit(message);
+    await emit(message, true, true);
     throw err;
   }
 }

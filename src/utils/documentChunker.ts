@@ -20,6 +20,104 @@ export function decodeXmlEntities(text: string): string {
 const CODE_HINT_REGEX =
   /\b(public|private|protected|class|interface|extends|implements|throws|throw|try|catch|finally|new|return|void|static|import|package|super|this)\b|[{};]|=>|@Override|Exception|Throwable/;
 
+const PAGE_NUMBER_LINE_REGEX = /^(?:pagina|page|slide|pag\.?)?\s*\d{1,3}(?:\s*(?:\/|di|of)\s*\d{1,3})?$/i;
+
+export function estimateTokenCount(text: string): number {
+  if (!text) return 0;
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  // Code and dense punctuation tokenize closer to ~3.2 chars/token; Italian prose ~3.8 chars/token
+  const divisor = CODE_HINT_REGEX.test(trimmed) ? 3.3 : 3.75;
+  return Math.max(1, Math.ceil(trimmed.length / divisor));
+}
+
+export function stripRepetitiveSlideBoilerplate(segments: ExtractedSegment[]): {
+  segments: ExtractedSegment[];
+  removedLinesCount: number;
+  savedChars: number;
+} {
+  if (segments.length < 3) {
+    return { segments, removedLinesCount: 0, savedChars: 0 };
+  }
+
+  const lineSegmentCounts = new Map<string, number>();
+  for (const seg of segments) {
+    const seenInSeg = new Set<string>();
+    for (const rawLine of seg.text.split('\n')) {
+      const norm = rawLine.replace(/\s+/g, ' ').trim();
+      if (!norm || norm.length > 110) continue;
+      if (CODE_HINT_REGEX.test(norm)) continue;
+      const key = norm.toLowerCase();
+      if (!seenInSeg.has(key)) {
+        seenInSeg.add(key);
+        lineSegmentCounts.set(key, (lineSegmentCounts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  // Lines repeating verbatim on >= 40% of slides/pages (min 3 slides) are deck headers/footers/copyrights
+  const repeatThreshold = Math.max(3, Math.ceil(segments.length * 0.4));
+  const boilerplateKeys = new Set<string>();
+  for (const [key, count] of lineSegmentCounts.entries()) {
+    if (count >= repeatThreshold) {
+      boilerplateKeys.add(key);
+    }
+  }
+
+  let removedLinesCount = 0;
+  let savedChars = 0;
+
+  const cleanedSegments = segments.map((seg) => {
+    const originalLen = seg.text.length;
+    const keptLines: string[] = [];
+
+    for (const rawLine of seg.text.split('\n')) {
+      const trimmed = rawLine.replace(/\s+/g, ' ').trim();
+      if (!trimmed) continue;
+
+      const isCode = CODE_HINT_REGEX.test(rawLine);
+      const normKey = trimmed.toLowerCase();
+      const isBoilerplate =
+        !isCode &&
+        (boilerplateKeys.has(normKey) ||
+          PAGE_NUMBER_LINE_REGEX.test(trimmed) ||
+          /^©|^copyright\b|tutti i diritti riservati/i.test(trimmed));
+
+      if (isBoilerplate) {
+        removedLinesCount++;
+        continue;
+      }
+      keptLines.push(rawLine);
+    }
+
+    // Preserve original text if cleaning would leave an otherwise non-empty slide completely blank
+    const nextText = keptLines.length > 0 ? keptLines.join('\n') : seg.text;
+    savedChars += Math.max(0, originalLen - nextText.length);
+    return nextText === seg.text ? seg : { ...seg, text: nextText };
+  });
+
+  return { segments: cleanedSegments, removedLinesCount, savedChars };
+}
+
+export function estimateTextOverlapRatio(textA: string, textB: string): number {
+  const tokenize = (s: string): Set<string> => {
+    const tokens = s
+      .toLowerCase()
+      .replace(/[^a-z0-9àèéìòù]+/gi, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 4);
+    return new Set(tokens.slice(0, 120));
+  };
+  const setA = tokenize(textA);
+  const setB = tokenize(textB);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let intersection = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) intersection++;
+  }
+  return intersection / Math.min(setA.size, setB.size);
+}
+
 export function looksLikeCode(text: string): boolean {
   if (!text) return false;
   const lines = text.split('\n');
@@ -187,8 +285,21 @@ function buildBoundarySnippet(segment: ExtractedSegment | undefined, mode: 'prev
   if (!segment) return undefined;
   const body = segment.text.trim();
   if (!body) return undefined;
-  const snippet = mode === 'prev' ? body.slice(-340) : body.slice(0, 340);
+  const snippet = mode === 'prev' ? body.slice(-260) : body.slice(0, 260);
   return `[${segment.label} — contesto adiacente]: ${snippet}`;
+}
+
+function buildOutlineBoundaryHint(
+  topic: OutlineTopic | undefined,
+  segment: ExtractedSegment | undefined,
+  mode: 'prev' | 'next',
+): string | undefined {
+  if (!segment) return undefined;
+  if (topic) {
+    const subs = topic.subtopics.slice(0, 3).join('; ');
+    return `[${segment.label} — ${mode === 'prev' ? 'precedente' : 'successivo'}: ${topic.title}${subs ? ` (${subs})` : ''}]`;
+  }
+  return buildBoundarySnippet(segment, mode);
 }
 
 export function buildContextChunks(
@@ -350,6 +461,11 @@ export function buildSemanticMapChunks(
     const assignedTopic = startTopic ?? topicAssignments.get(first.index);
     const chunkNumber = chunks.length + 1;
 
+    const prevSeg = first.index > 0 ? segments[first.index - 1] : undefined;
+    const nextSeg = last.index + 1 < segments.length ? segments[last.index + 1] : undefined;
+    const prevTopic = prevSeg ? topicAssignments.get(prevSeg.index) : undefined;
+    const nextTopic = nextSeg ? topicAssignments.get(nextSeg.index) : undefined;
+
     chunks.push({
       chunkIndex: chunks.length,
       id: `block-${chunkNumber}-u${first.pageOrSlide}-${last.pageOrSlide}`,
@@ -358,8 +474,8 @@ export function buildSemanticMapChunks(
       topicTitle: assignedTopic?.title || inferSegmentTitle(first),
       slideNumbers: picked.map((s) => s.pageOrSlide),
       text: picked.map(formatSegmentBlock).join('\n\n'),
-      prevContext: buildBoundarySnippet(first.index > 0 ? segments[first.index - 1] : undefined, 'prev'),
-      nextContext: buildBoundarySnippet(last.index + 1 < segments.length ? segments[last.index + 1] : undefined, 'next'),
+      prevContext: buildOutlineBoundaryHint(prevTopic, prevSeg, 'prev'),
+      nextContext: buildOutlineBoundaryHint(nextTopic, nextSeg, 'next'),
       segments: picked,
     });
 

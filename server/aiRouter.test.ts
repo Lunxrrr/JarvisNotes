@@ -226,3 +226,61 @@ test('AiRouter reports distinct message with [model: status] diagnostics for mix
   );
 });
 
+test('AiRouter deprioritizes tight-TPM Groq models on dense prompts and finishes hedged Phase 1 via faster provider', async () => {
+  const groqTight: ProviderTarget = {
+    id: 'groq-llama',
+    label: 'Groq Tight',
+    kind: 'openai-compat',
+    apiKey: 'gsk_123',
+    baseUrl: 'https://example.invalid/v1',
+    model: 'llama-3.3-70b-versatile',
+    supportsVision: false,
+  };
+  const openRouterLarge: ProviderTarget = {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    kind: 'openai-compat',
+    apiKey: 'or_123',
+    baseUrl: 'https://example.invalid/v1',
+    model: 'openrouter/free',
+    supportsVision: false,
+  };
+
+  const orderSeen: string[] = [];
+  const tpmRouter = new AiRouter({
+    getChain: () => [groqTight, openRouterLarge],
+    invoker: async (target) => {
+      orderSeen.push(target.id);
+      return `ok-from-${target.id}`;
+    },
+  });
+
+  // 24,000 chars ~ 6,857 estimated tokens -> exceeds Groq llama-3.3-70b's 5,200 safe TPM budget
+  const denseRes = await tpmRouter.generate({
+    systemInstruction: 's',
+    prompt: 'x'.repeat(24_000),
+  });
+  assert.equal(denseRes.providerId, 'openrouter');
+  assert.deepEqual(orderSeen, ['openrouter']);
+
+  // Hedged Phase 1: primary stalls, second provider wins rapidly
+  const hedgedRouter = new AiRouter({
+    getChain: () => [MOCK_CHAIN[0], MOCK_CHAIN[1]],
+    invoker: async (target) => {
+      if (target.id === 'provider-a') {
+        await new Promise((r) => setTimeout(r, 350));
+        return 'slow-a';
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      return 'fast-hedged-b';
+    },
+  });
+  const hedgedRes = await hedgedRouter.generate({
+    systemInstruction: 's',
+    prompt: 'short-index',
+    hedgedAfterMs: 30,
+  });
+  assert.equal(hedgedRes.providerId, 'provider-b');
+  assert.equal(hedgedRes.text, 'fast-hedged-b');
+});
+
