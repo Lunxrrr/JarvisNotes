@@ -1029,9 +1029,16 @@
   overflow-x: auto;
   overflow-y: hidden;
   text-align: center;
+  position: relative;
 }
-.shell.dark .summary-prose .katex {
-  color: #f4f4f5;
+.shell .summary-prose .katex-display > .katex {
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+.shell .summary-prose .katex {
+  color: inherit;
+  border: none !important;
 }
 .shell .summary-extra-card {
   border: 1px solid var(--line);
