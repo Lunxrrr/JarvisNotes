@@ -269,7 +269,9 @@ export default function StudyToolsPanel({ userId, item, mode }: StudyToolsPanelP
             {history.map((entry) => (
               <article key={entry.id} className="summary-section-card">
                 <div className="study-qa-header">
-                  <strong>{entry.question}</strong>
+                  <strong>
+                    <FormattedStudyContent content={entry.question} inline />
+                  </strong>
                   {entry.sectionTitle && <small>{entry.sectionTitle}</small>}
                 </div>
                 <div className="summary-section-body">
@@ -347,7 +349,7 @@ export default function StudyToolsPanel({ userId, item, mode }: StudyToolsPanelP
                 <section key={q.id} className="summary-card">
                   <div className="study-question-head">
                     <strong>
-                      {idx + 1}. {q.question}
+                      {idx + 1}. <FormattedStudyContent content={q.question} inline />
                     </strong>
                     {q.sourceRef && <small>{q.sourceRef}</small>}
                   </div>
@@ -370,7 +372,9 @@ export default function StudyToolsPanel({ userId, item, mode }: StudyToolsPanelP
                           }
                         >
                           <span>{String.fromCharCode(65 + optIdx)}.</span>
-                          <span>{opt}</span>
+                          <span className="study-quiz-option-text">
+                            <FormattedStudyContent content={opt} inline />
+                          </span>
                           {isAnswered && isRight && <CheckCircle2 size={16} aria-hidden="true" />}
                           {isAnswered && isPicked && !isRight && (
                             <XCircle size={16} aria-hidden="true" />
@@ -467,7 +471,9 @@ export default function StudyToolsPanel({ userId, item, mode }: StudyToolsPanelP
               />
             </div>
             {!cardFlipped && activeCard.hint && (
-              <small className="study-flashcard-hint">Suggerimento: {activeCard.hint}</small>
+              <small className="study-flashcard-hint">
+                Suggerimento: <FormattedStudyContent content={activeCard.hint} inline />
+              </small>
             )}
             {activeCard.sourceRef && (
               <small className="study-flashcard-ref">{activeCard.sourceRef}</small>

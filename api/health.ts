@@ -1,6 +1,17 @@
-import { handleHealth, sendJson, type ApiRequest, type ApiResponse } from '../server/handlers.js';
+import {
+  applySecurityHeaders,
+  enforceApiBurstRateLimit,
+  handleHealth,
+  sendJson,
+  type ApiRequest,
+  type ApiResponse,
+} from '../server/apiApp.js';
 
 export default function handler(req: ApiRequest, res: ApiResponse) {
+  applySecurityHeaders(res);
+  if (!enforceApiBurstRateLimit(req, res)) {
+    return;
+  }
   try {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET');
@@ -8,8 +19,7 @@ export default function handler(req: ApiRequest, res: ApiResponse) {
       return;
     }
     handleHealth(req, res);
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Errore interno del server.';
-    sendJson(res, 500, { error: message });
+  } catch {
+    sendJson(res, 500, { error: 'Errore interno del server.' });
   }
 }

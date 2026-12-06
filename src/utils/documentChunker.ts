@@ -17,6 +17,62 @@ export function decodeXmlEntities(text: string): string {
     });
 }
 
+const SYMBOL_FONT_PUA_MAP: Record<string, string> = {
+  '\uF022': '∀',
+  '\uF024': '∃',
+  '\uF02A': '∗',
+  '\uF02D': '−',
+  '\uF03C': '<',
+  '\uF03D': '=',
+  '\uF03E': '>',
+  '\uF044': 'Δ',
+  '\uF053': 'Σ',
+  '\uF057': 'Ω',
+  '\uF061': 'α',
+  '\uF062': 'β',
+  '\uF064': 'δ',
+  '\uF065': 'ε',
+  '\uF067': 'γ',
+  '\uF06C': 'λ',
+  '\uF06D': 'μ',
+  '\uF070': 'π',
+  '\uF071': 'θ',
+  '\uF073': 'σ',
+  '\uF0A3': '≤',
+  '\uF0A5': '∞',
+  '\uF0AB': '↔',
+  '\uF0AC': '←',
+  '\uF0AE': '→',
+  '\uF0B1': '±',
+  '\uF0B3': '≥',
+  '\uF0B4': '×',
+  '\uF0B7': '·',
+  '\uF0B9': '≠',
+  '\uF0BA': '≡',
+  '\uF0BB': '≈',
+  '\uF0C5': '⊕',
+  '\uF0C6': '∅',
+  '\uF0C7': '∩',
+  '\uF0C8': '∪',
+  '\uF0C9': '⊃',
+  '\uF0CC': '⊂',
+  '\uF0CE': '∈',
+  '\uF0CF': '∉',
+  '\uF0D6': '√',
+  '\uF0D7': '·',
+  '\uF0D8': '¬',
+  '\uF0D9': '∧',
+  '\uF0DA': '∨',
+  '\uF0DB': '⇔',
+  '\uF0DE': '⇒',
+  '\uF0E5': '∑',
+};
+
+export function normalizeExtractedPdfSymbols(text: string): string {
+  if (!text) return '';
+  return text.replace(/[\uF020-\uF0FF]/g, (ch) => SYMBOL_FONT_PUA_MAP[ch] ?? ch);
+}
+
 const CODE_HINT_REGEX =
   /\b(public|private|protected|class|interface|extends|implements|throws|throw|try|catch|finally|new|return|void|static|import|package|super|this)\b|[{};]|=>|@Override|Exception|Throwable/;
 

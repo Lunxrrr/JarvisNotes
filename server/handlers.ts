@@ -35,6 +35,11 @@ import {
   QUIZ_SCHEMA,
   QUIZ_SYSTEM,
 } from './studyPrompts.js';
+import {
+  ZodClassifyUploadRequest,
+  ZodStudyGenerateRequest,
+  ZodSummaryPhaseRequest,
+} from './securitySchemas.js';
 import type { OutlineTopic } from '../src/utils/summaryTypes.js';
 
 export type ApiRequest = IncomingMessage & {
@@ -75,8 +80,23 @@ type RateBucket = {
   classifies: number[];
 };
 
-const MAX_JSON_BODY_BYTES = 12 * 1024 * 1024;
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const userRateBuckets = new Map<string, RateBucket>();
+const UNSAFE_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasUnsafePrototypeKeys(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasUnsafePrototypeKeys(item, depth + 1));
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (UNSAFE_PROTO_KEYS.has(key)) return true;
+    if (hasUnsafePrototypeKeys((value as Record<string, unknown>)[key], depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function sanitizeFolderName(value: string): string {
   const cleaned = value
@@ -321,6 +341,14 @@ export async function handleClassifyUpload(req: ApiRequest, res: ApiResponse): P
     return;
   }
 
+  const parsedClassify = hasUnsafePrototypeKeys(body)
+    ? { success: false as const }
+    : ZodClassifyUploadRequest.safeParse(body);
+  if (!parsedClassify.success) {
+    sendJson(res, 400, { error: 'Payload della richiesta non valido o con campi non consentiti.' });
+    return;
+  }
+
   if (!Array.isArray(body?.files) || body.files.length === 0 || body.files.length > 20) {
     sendJson(res, 400, { error: 'Seleziona da 1 a 20 file da analizzare.' });
     return;
@@ -507,10 +535,8 @@ export async function handleClassifyUpload(req: ApiRequest, res: ApiResponse): P
       sendJson(res, status, { error: err.message });
       return;
     }
-    const message =
-      err instanceof Error ? err.message : 'Errore imprevisto durante la classificazione AI.';
     sendJson(res, 502, {
-      error: `Impossibile completare l'analisi con JarvisNotes IA: ${message}`,
+      error: 'Impossibile completare l’analisi con JarvisNotes IA in questo momento. Riprova tra poco.',
     });
   }
 }
@@ -539,6 +565,14 @@ export async function handleSummaryPhase(req: ApiRequest, res: ApiResponse): Pro
   const phase = typeof body.phase === 'string' ? body.phase : '';
   if (!['analyze', 'elaborate', 'consolidate', 'verify'].includes(phase)) {
     sendJson(res, 400, { error: 'Fase di generazione non valida.' });
+    return;
+  }
+
+  const parsedPhase = hasUnsafePrototypeKeys(body)
+    ? { success: false as const }
+    : ZodSummaryPhaseRequest.safeParse(body);
+  if (!parsedPhase.success) {
+    sendJson(res, 400, { error: 'Payload della richiesta non valido o con campi non consentiti.' });
     return;
   }
 
@@ -943,6 +977,14 @@ export async function handleStudyGenerate(req: ApiRequest, res: ApiResponse): Pr
   const rateCheck = checkSummaryRateLimit(authUserId, 'phase');
   if (!rateCheck.allowed) {
     sendJson(res, 429, { error: rateCheck.message });
+    return;
+  }
+
+  const parsedStudy = hasUnsafePrototypeKeys(body)
+    ? { success: false as const }
+    : ZodStudyGenerateRequest.safeParse(body);
+  if (!parsedStudy.success) {
+    sendJson(res, 400, { error: 'Payload della richiesta non valido o con campi non consentiti.' });
     return;
   }
 

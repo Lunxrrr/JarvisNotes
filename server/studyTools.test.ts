@@ -75,3 +75,32 @@ test('normalizeFlashcards parses active-recall cards and build prompts respect c
   });
   assert.ok(explainPrompt.length < 11_000);
 });
+
+test('normalizeQuizQuestions preserves single-backslash LaTeX without control-char corruption and wraps bare macros', () => {
+  const rawWithSingleBackslashes = String.raw`{
+    "questions": [
+      {
+        "question": "Quale espressione equivale a $A \lor B$ usando solo NOT e AND?",
+        "options": [
+          "$\neg(\neg A \land \neg B)$",
+          "$\overline{A \cdot B}$",
+          "\neg A \land \neg B",
+          "A \oplus B \rightarrow \frac{1}{2} \times 2"
+        ],
+        "correctIndex": 0,
+        "explanation": "Per De Morgan: $\neg(\neg A \land \neg B) \equiv A \lor B$."
+      }
+    ]
+  }`;
+
+  const parsed = normalizeQuizQuestions(rawWithSingleBackslashes, 'Algebra di Boole');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].question, 'Quale espressione equivale a $A \\lor B$ usando solo NOT e AND?');
+  assert.equal(parsed[0].options[0], '$\\neg(\\neg A \\land \\neg B)$');
+  assert.equal(parsed[0].options[1], '$\\overline{A \\cdot B}$');
+  assert.equal(parsed[0].options[2], '$\\neg$ A $\\land$ $\\neg$ B');
+  assert.equal(parsed[0].options[3], 'A $\\oplus$ B $\\rightarrow$ $\\frac{1}{2}$ $\\times$ 2');
+  assert.ok(!parsed[0].options.some((o) => /[\x08\x0c\n\t\r]/.test(o)));
+  assert.equal(parsed[0].explanation, 'Per De Morgan: $\\neg(\\neg A \\land \\neg B) \\equiv A \\lor B$.');
+});
+

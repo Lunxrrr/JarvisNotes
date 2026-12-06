@@ -1,8 +1,52 @@
 import { Type } from '@google/genai';
 import type { DocumentOutline, OutlineTopic } from '../src/utils/summaryTypes.js';
 
+const LATEX_CONTROL_SUFFIXES =
+  /^(?:neg|neq|nabla|nless|ngtr|notin|ni|nu|rightarrow|Rightarrow|right|rceil|rfloor|rho|times|theta|tau|text|textbf|textit|texttt|triangle|top|to(?![a-zA-Z])|bar|beta|bmod|big|binom|bot|frac|forall|phi|varphi)/;
+
+export function repairCorruptedLatexControls(text: string): string {
+  if (!text) return text;
+  let fixed = text
+    // Backspace (\x08) and form-feed (\x0c) never legitimately appear in study text;
+    // when followed by LaTeX command stems they come from \bar, \frac, \forall, etc.
+    .replace(/\x08(ar|eta|mod|ig|inom|ot)\b/g, '\\b$1')
+    .replace(/\x0c(rac|orall|hi|arphi)\b/g, '\\f$1')
+    // Tab / CR followed by specific LaTeX command stems
+    .replace(/\t(imes|heta|ext(?:bf|it|tt)?|au|riangle|op)\b/g, '\\t$1')
+    .replace(/\r(ightarrow|ight|ceil|floor|ho)\b/g, '\\r$1');
+
+  // Inside $...$ or $$...$$ math blocks, restore \n + eg/eq/abla/otin and \t + o
+  fixed = fixed.replace(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g, (mathSpan) =>
+    mathSpan
+      .replace(/\n(eg|eq|abla|less|gtr|otin|u)(?![a-zA-Z])/g, '\\n$1')
+      .replace(/\t(o)(?![a-zA-Z])/g, '\\t$1'),
+  );
+
+  // Also restore standalone \n + eg / eq right before math operand e.g. "\neg(A)" or "\neg A"
+  fixed = fixed.replace(/(^|[\s(])\n(eg|eq)(?=\s*[(\[{A-Za-z0-9\\])/g, '$1\\n$2');
+  return fixed;
+}
+
+function repairObjectStringsDeep<T>(value: T): T {
+  if (typeof value === 'string') {
+    return repairCorruptedLatexControls(value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => repairObjectStringsDeep(item)) as T;
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = repairObjectStringsDeep(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 function sanitizeJsonControlChars(input: string): string {
-  // Replace unescaped literal newlines/tabs inside JSON strings and strip trailing commas
+  // Replace unescaped literal newlines/tabs and unescaped LaTeX backslashes inside JSON strings
   let out = '';
   let inString = false;
   let escaped = false;
@@ -15,8 +59,30 @@ function sanitizeJsonControlChars(input: string): string {
       continue;
     }
     if (ch === '\\' && inString) {
-      out += ch;
-      escaped = true;
+      const next = input[i + 1] ?? '';
+      if (next === '"' || next === '\\' || next === '/') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}/.test(input.slice(i + 2, i + 6))) {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (next === 'n' || next === 'r' || next === 't' || next === 'b' || next === 'f') {
+        const tail = input.slice(i + 1, i + 16);
+        if (LATEX_CONTROL_SUFFIXES.test(tail)) {
+          // Unescaped LaTeX macro like \neg, \frac, \bar, \times, \rightarrow -> double escape
+          out += '\\\\';
+          continue;
+        }
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      // Invalid JSON escape such as \land, \lor, \cdot, \oplus, \overline, \alpha -> preserve literal backslash
+      out += '\\\\';
       continue;
     }
     if (ch === '"') {
@@ -51,7 +117,7 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     try {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+        return repairObjectStringsDeep(parsed as Record<string, unknown>);
       }
       return null;
     } catch {
@@ -60,17 +126,17 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
   };
 
   const tryParseAndRepair = (candidate: string): Record<string, unknown> | null => {
+    const repaired = tryParse(sanitizeJsonControlChars(candidate));
+    if (repaired) return repaired;
+
     const direct = tryParse(candidate);
     if (direct) return direct;
-
-    const repairedWhole = tryParse(sanitizeJsonControlChars(candidate));
-    if (repairedWhole) return repairedWhole;
 
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start >= 0 && end > start) {
       const sliced = candidate.slice(start, end + 1);
-      return tryParse(sliced) ?? tryParse(sanitizeJsonControlChars(sliced));
+      return tryParse(sanitizeJsonControlChars(sliced)) ?? tryParse(sliced);
     }
     return null;
   };
@@ -203,7 +269,7 @@ export const PHASE_B_SYSTEM =
   '- **Grassetto strategico**: evidenzia in **grassetto** le parole chiave e le frasi di sintesi (es. **"Serve proprio a individuare visivamente queste semplificazioni."**).\n' +
   '- **Scansione numerata discorsiva**: organizza i sotto-concetti con intestazioni `#### 1. L’idea fondamentale`, `#### 2. Come funziona concretamente?`, `#### 3. Esempio pratico commentato`.\n' +
   '- **Zero citazioni di slide nel testo**: non inserire **mai** riferimenti a slide o pagine nel corpo della spiegazione o nei titoli (niente `[Slide 104]`, `(Pagina 12)`, ecc.). Il tracciamento delle fonti è gestito interamente nei metadati di sezione.\n' +
-  '- **Formule in blocco (LaTeX)**: usa i delimitatori `$$ ... $$` **esclusivamente** per vere formule matematiche, algebriche o logiche (es. complessità $O(n \log n)$, equazioni, relazioni booleane), senza abusare di `$$` per schemi testuali.\n' +
+  '- **Formule in blocco (LaTeX)**: usa i delimitatori `$$ ... $$` **esclusivamente** per vere formule matematiche, algebriche o logiche (es. complessità $O(n \\log n)$, equazioni, relazioni booleane con operatori sempre espliciti), senza abusare di `$$` per schemi testuali.\n' +
   '- **Tabelle per schemi e confronti**: usa tabelle Markdown pulite per stati, complessità o proprietà a confronto.\n' +
   '- **Codice tipizzato stile IDE**: usa backtick tripli con il linguaggio esplicito (es. ```java, ```python, ```sql) preservando classi, generici (`Stack<T>`) e firme, con spiegazione dettagliata riga per riga subito sotto.\n\n' +
   'FORMATO OBBLIGATORIO:\n' +

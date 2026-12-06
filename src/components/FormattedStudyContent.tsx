@@ -46,14 +46,43 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   json: 'json',
 };
 
+const BARE_LATEX_TOKEN_REGEX =
+  /\\(?:(?:overline|bar|sqrt)\{[^{}]+\}|frac\{[^{}]+\}\{[^{}]+\}|(?:land|lor|neg|oplus|cdot|rightarrow|leftrightarrow|Rightarrow|Leftrightarrow|forall|exists|neq|leq?|geq?|times|approx|equiv|subseteq?|in|notin|cup|cap|emptyset|infty|alpha|beta|gamma|delta|lambda|theta|sigma|sum|prod)\b)/g;
+
+function repairCorruptedLatexForDisplay(text: string): string {
+  let fixed = text
+    .replace(/\x08(ar|eta|mod|ig|inom|ot)\b/g, '\\b$1')
+    .replace(/\x0c(rac|orall|hi|arphi)\b/g, '\\f$1')
+    .replace(/\t(imes|heta|ext(?:bf|it|tt)?|au|riangle|op)\b/g, '\\t$1')
+    .replace(/\r(ightarrow|ight|ceil|floor|ho)\b/g, '\\r$1');
+
+  fixed = fixed.replace(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g, (mathSpan) =>
+    mathSpan
+      .replace(/\n(eg|eq|abla|less|gtr|otin|u)(?![a-zA-Z])/g, '\\n$1')
+      .replace(/\t(o)(?![a-zA-Z])/g, '\\t$1'),
+  );
+
+  fixed = fixed.replace(/(^|[\s(])\n(eg|eq)(?=\s*[(\[{A-Za-z0-9\\])/g, '$1\\n$2');
+  return fixed;
+}
+
 function normalizeMathDelimiters(markdown: string): string {
-  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  const repaired = repairCorruptedLatexForDisplay(markdown);
+  const segments = repaired.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
   return segments
     .map((seg, idx) => {
       if (idx % 2 === 1) return seg;
-      return seg
+      const normalizedDelims = seg
         .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => `\n$$\n${inner.trim()}\n$$\n`)
         .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
+
+      const mathParts = normalizedDelims.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g);
+      return mathParts
+        .map((part, pIdx) => {
+          if (pIdx % 2 === 1) return part;
+          return part.replace(BARE_LATEX_TOKEN_REGEX, (tok) => `$${tok}$`);
+        })
+        .join('');
     })
     .join('');
 }
@@ -140,98 +169,154 @@ function CodeBlockCard({ language, code }: { language?: string; code: string }) 
   );
 }
 
-export default function FormattedStudyContent({ content }: { content: string }) {
+const studySanitizeSchema = {
+  ...defaultSchema,
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [
+      ...(defaultSchema.attributes?.code || []),
+      ['className', /^language-./, 'math-inline', 'math-display'],
+    ],
+    div: [
+      ...(defaultSchema.attributes?.div || []),
+      ['className', 'math', 'math-display'],
+    ],
+    span: [
+      ...(defaultSchema.attributes?.span || []),
+      ['className', 'math', 'math-inline'],
+    ],
+  },
+};
+
+function safeUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (/^(javascript|vbscript|data):/i.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+export default function FormattedStudyContent({
+  content,
+  inline = false,
+}: {
+  content: string;
+  inline?: boolean;
+}) {
   const prepared = normalizeMathDelimiters(content.replace(/\r\n/g, '\n'));
+
+  const markdownElement = (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm, remarkMath]}
+      rehypePlugins={[[rehypeSanitize, studySanitizeSchema], rehypeKatex]}
+      urlTransform={safeUrlTransform}
+      components={{
+        a: ({ href, children }) => (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[var(--accent)] underline underline-offset-2"
+          >
+            {children}
+          </a>
+        ),
+        h3: ({ children }) => (
+          <h3 className="mt-6 mb-2 text-[17px] font-bold tracking-tight text-[var(--accent)] first:mt-0">
+            {children}
+          </h3>
+        ),
+        h4: ({ children }) => (
+          <h4 className="mt-5 mb-2 text-[15.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            {children}
+          </h4>
+        ),
+        p: ({ children }) =>
+          inline ? (
+            <span>{children}</span>
+          ) : (
+            <p className="my-0 leading-[1.75] text-[var(--text)]">{children}</p>
+          ),
+        strong: ({ children }) => (
+          <strong className="font-semibold text-zinc-950 dark:text-white">{children}</strong>
+        ),
+        em: ({ children }) => (
+          <em className="italic text-zinc-700 dark:text-zinc-300">{children}</em>
+        ),
+        ul: ({ children }) => (
+          <ul className="my-2 list-disc space-y-1.5 pl-5">{children}</ul>
+        ),
+        ol: ({ children }) => (
+          <ol className="my-2 list-decimal space-y-1.5 pl-5">{children}</ol>
+        ),
+        li: ({ children }) => <li className="pl-1 leading-[1.7]">{children}</li>,
+        blockquote: ({ children }) => (
+          <blockquote className="my-4 rounded-r-xl border-l-4 border-[var(--accent)] bg-[var(--side)] px-4 py-3 text-[14.5px] leading-relaxed">
+            {children}
+          </blockquote>
+        ),
+        hr: () => <hr className="my-5 border-t border-[var(--line)]" />,
+        table: ({ children }) => (
+          <div className="my-5 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--side)]/40">
+            <table className="w-full border-collapse text-left text-[14px]">{children}</table>
+          </div>
+        ),
+        thead: ({ children }) => (
+          <thead className="border-b border-[var(--line)] bg-[var(--side)] text-xs font-semibold tracking-wide text-zinc-700 uppercase dark:text-zinc-200">
+            {children}
+          </thead>
+        ),
+        th: ({ children }) => (
+          <th className="px-4 py-2.5 font-semibold whitespace-nowrap">{children}</th>
+        ),
+        td: ({ children }) => (
+          <td className="border-t border-[var(--line)] px-4 py-2.5 align-top leading-relaxed">
+            {children}
+          </td>
+        ),
+        tr: ({ children }) => (
+          <tr className="transition-colors hover:bg-[var(--hover)]">{children}</tr>
+        ),
+        pre: ({ children }) => {
+          if (isValidElement(children) && children.type === CodeBlockCard) {
+            return <>{children}</>;
+          }
+          const fallbackCode = extractNodeText(children).replace(/\n$/, '');
+          if (
+            isValidElement<{ className?: string }>(children) &&
+            typeof children.props.className === 'string' &&
+            children.props.className.includes('summary-inline-code')
+          ) {
+            return <CodeBlockCard code={fallbackCode} />;
+          }
+          return <>{children}</>;
+        },
+        code: ({ className, children }) => {
+          const langMatch = /language-([^\s]+)/.exec(className || '');
+          const text = String(children).replace(/\n$/, '');
+          if (!inline && (langMatch || text.includes('\n'))) {
+            return <CodeBlockCard language={langMatch?.[1]} code={text} />;
+          }
+          return (
+            <code className="summary-inline-code rounded-md border border-[var(--line)] bg-[var(--side)] px-1.5 py-0.5 font-mono text-[0.86em] font-medium text-[#6d28d9] dark:border-white/15 dark:bg-white/10 dark:text-[#c4b5fd]">
+              {children}
+            </code>
+          );
+        },
+      }}
+    >
+      {prepared}
+    </ReactMarkdown>
+  );
+
+  if (inline) {
+    return <span className="summary-prose-inline">{markdownElement}</span>;
+  }
 
   return (
     <div className="summary-prose space-y-3.5 text-[15px] leading-relaxed text-[var(--text)]">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
-        components={{
-          h3: ({ children }) => (
-            <h3 className="mt-6 mb-2 text-[17px] font-bold tracking-tight text-[var(--accent)] first:mt-0">
-              {children}
-            </h3>
-          ),
-          h4: ({ children }) => (
-            <h4 className="mt-5 mb-2 text-[15.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-              {children}
-            </h4>
-          ),
-          p: ({ children }) => (
-            <p className="my-0 leading-[1.75] text-[var(--text)]">{children}</p>
-          ),
-          strong: ({ children }) => (
-            <strong className="font-semibold text-zinc-950 dark:text-white">{children}</strong>
-          ),
-          em: ({ children }) => (
-            <em className="italic text-zinc-700 dark:text-zinc-300">{children}</em>
-          ),
-          ul: ({ children }) => (
-            <ul className="my-2 list-disc space-y-1.5 pl-5">{children}</ul>
-          ),
-          ol: ({ children }) => (
-            <ol className="my-2 list-decimal space-y-1.5 pl-5">{children}</ol>
-          ),
-          li: ({ children }) => <li className="pl-1 leading-[1.7]">{children}</li>,
-          blockquote: ({ children }) => (
-            <blockquote className="my-4 rounded-r-xl border-l-4 border-[var(--accent)] bg-[var(--side)] px-4 py-3 text-[14.5px] leading-relaxed">
-              {children}
-            </blockquote>
-          ),
-          hr: () => <hr className="my-5 border-t border-[var(--line)]" />,
-          table: ({ children }) => (
-            <div className="my-5 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--side)]/40">
-              <table className="w-full border-collapse text-left text-[14px]">{children}</table>
-            </div>
-          ),
-          thead: ({ children }) => (
-            <thead className="border-b border-[var(--line)] bg-[var(--side)] text-xs font-semibold tracking-wide text-zinc-700 uppercase dark:text-zinc-200">
-              {children}
-            </thead>
-          ),
-          th: ({ children }) => (
-            <th className="px-4 py-2.5 font-semibold whitespace-nowrap">{children}</th>
-          ),
-          td: ({ children }) => (
-            <td className="border-t border-[var(--line)] px-4 py-2.5 align-top leading-relaxed">
-              {children}
-            </td>
-          ),
-          tr: ({ children }) => (
-            <tr className="transition-colors hover:bg-[var(--hover)]">{children}</tr>
-          ),
-          pre: ({ children }) => {
-            if (isValidElement(children) && children.type === CodeBlockCard) {
-              return <>{children}</>;
-            }
-            const fallbackCode = extractNodeText(children).replace(/\n$/, '');
-            if (
-              isValidElement<{ className?: string }>(children) &&
-              typeof children.props.className === 'string' &&
-              children.props.className.includes('summary-inline-code')
-            ) {
-              return <CodeBlockCard code={fallbackCode} />;
-            }
-            return <>{children}</>;
-          },
-          code: ({ className, children }) => {
-            const langMatch = /language-([^\s]+)/.exec(className || '');
-            const text = String(children).replace(/\n$/, '');
-            if (langMatch || text.includes('\n')) {
-              return <CodeBlockCard language={langMatch?.[1]} code={text} />;
-            }
-            return (
-              <code className="summary-inline-code rounded-md border border-[var(--line)] bg-[var(--side)] px-1.5 py-0.5 font-mono text-[0.86em] font-medium text-[#6d28d9] dark:border-white/15 dark:bg-white/10 dark:text-[#c4b5fd]">
-                {children}
-              </code>
-            );
-          },
-        }}
-      >
-        {prepared}
-      </ReactMarkdown>
+      {markdownElement}
     </div>
   );
 }

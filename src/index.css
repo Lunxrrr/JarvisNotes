@@ -1036,9 +1036,15 @@
   outline: none !important;
   box-shadow: none !important;
 }
-.shell .summary-prose .katex {
+.shell .summary-prose .katex,
+.shell .summary-prose-inline .katex {
   color: inherit;
   border: none !important;
+  font-size: 1.04em;
+}
+.shell .summary-prose-inline {
+  display: inline;
+  line-height: inherit;
 }
 .shell .summary-extra-card {
   border: 1px solid var(--line);
@@ -1163,8 +1169,10 @@
   border-color: var(--accent);
   background: var(--hover);
 }
-.shell .study-quiz-option span:nth-child(2) {
+.shell .study-quiz-option span:nth-child(2),
+.shell .study-quiz-option .study-quiz-option-text {
   flex: 1;
+  min-width: 0;
 }
 .shell .study-quiz-option.correct {
   border-color: #2f9e66;

@@ -4,8 +4,11 @@ import {
   extractStructuredDocxText,
   extractStructuredSlideText,
   looksLikeCode,
+  normalizeExtractedPdfSymbols,
 } from './documentChunker';
 import type { ExtractedDocumentContent, ExtractedSegment } from './summaryTypes';
+
+export { normalizeExtractedPdfSymbols };
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -38,9 +41,11 @@ async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
     for (let i = 1; i <= maxPages && totalLen < 5000; i++) {
       const page = await doc.getPage(i);
       const content = await page.getTextContent();
-      const pageText = content.items
-        .map((item) => ('str' in item ? item.str : ''))
-        .join(' ')
+      const pageText = normalizeExtractedPdfSymbols(
+        content.items
+          .map((item) => ('str' in item ? item.str : ''))
+          .join(' '),
+      )
         .replace(/\s+/g, ' ')
         .trim();
       if (pageText) {
@@ -188,15 +193,20 @@ export async function extractFullDocumentForSummary(
           batchNums.map(async (pageNum) => {
             const page = await doc.getPage(pageNum);
             const content = await page.getTextContent();
-            type PositionedItem = { str: string; x: number; yBucket: number };
+            type PositionedItem = { str: string; x: number; width: number; yBucket: number };
             const items: PositionedItem[] = [];
 
             for (const item of content.items) {
               if (!('str' in item) || !item.str) continue;
+              const normalizedStr = normalizeExtractedPdfSymbols(item.str);
               const tx = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
               const x = Number(tx[4]) || 0;
               const y = Number(tx[5]) || 0;
-              items.push({ str: item.str, x, yBucket: Math.round(y / 3.5) });
+              const width =
+                'width' in item && typeof item.width === 'number' && item.width > 0
+                  ? item.width
+                  : normalizedStr.length * 4;
+              items.push({ str: normalizedStr, x, width, yBucket: Math.round(y / 3.5) });
             }
 
             // PDF coordinates start bottom-left: higher yBucket = higher on slide, then left-to-right x
@@ -212,7 +222,7 @@ export async function extractFullDocumentForSummary(
                 if (currentLine.trim()) lines.push(currentLine.trimEnd());
                 currentLine = it.str;
                 currentY = it.yBucket;
-                lastEndX = it.x + it.str.length * 4;
+                lastEndX = it.x + it.width;
               } else {
                 if (!currentLine) {
                   currentLine = it.str;
@@ -223,7 +233,7 @@ export async function extractFullDocumentForSummary(
                   currentLine += needsSpace ? ` ${it.str}` : it.str;
                 }
                 currentY = it.yBucket;
-                lastEndX = Math.max(lastEndX, it.x + it.str.length * 4);
+                lastEndX = Math.max(lastEndX, it.x + it.width);
               }
             }
             if (currentLine.trim()) lines.push(currentLine.trimEnd());

@@ -8,6 +8,7 @@ import {
   estimateTokenCount,
   extractStructuredSlideText,
   markStructuralSegments,
+  normalizeExtractedPdfSymbols,
   selectRelevantChunksForTopic,
   splitChunkIntoSmallerBlocks,
   stripRepetitiveSlideBoilerplate,
@@ -237,4 +238,13 @@ test('markStructuralSegments skips cover, objectives, agenda and closing slides 
   const coveredSlides = chunks.flatMap((c) => c.slideNumbers);
   assert.deepEqual(coveredSlides, [4, 5]);
 });
+
+test('normalizeExtractedPdfSymbols decodes Windows Symbol-font PUA logical and mathematical glyphs', () => {
+  const raw = '\uF0D8(\uF0D8A \uF0D9 \uF0D8B) \uF0DE A \uF0DA B, A \uF0C5 B, A \uF0B7 B \uF0B9 0';
+  assert.equal(
+    normalizeExtractedPdfSymbols(raw),
+    '¬(¬A ∧ ¬B) ⇒ A ∨ B, A ⊕ B, A · B ≠ 0',
+  );
+});
+
 

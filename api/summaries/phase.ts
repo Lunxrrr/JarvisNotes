@@ -1,11 +1,17 @@
 import {
+  applySecurityHeaders,
+  enforceApiBurstRateLimit,
   handleSummaryPhase,
   sendJson,
   type ApiRequest,
   type ApiResponse,
-} from '../../server/handlers.js';
+} from '../../server/apiApp.js';
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
+  applySecurityHeaders(res);
+  if (!enforceApiBurstRateLimit(req, res)) {
+    return;
+  }
   try {
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
@@ -13,8 +19,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return;
     }
     await handleSummaryPhase(req, res);
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Errore interno del generatore di riassunti.';
-    sendJson(res, 500, { error: message });
+  } catch {
+    sendJson(res, 500, { error: 'Errore interno del generatore di riassunti.' });
   }
 }

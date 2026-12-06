@@ -40,6 +40,7 @@ function createMockReq(options: {
   emitter.method = options.method || 'GET';
   emitter.headers = options.headers || {};
   emitter.body = options.body;
+  emitter.destroy = () => emitter;
   return emitter;
 }
 
@@ -161,3 +162,103 @@ test('readJsonBody handles Buffer body and readableEnded streams safely', async 
   const empty = await readJsonBody(endedReq);
   assert.deepEqual(empty, {});
 });
+
+test('applySecurityHeaders sets all required OWASP HTTP security headers', async () => {
+  const { applySecurityHeaders } = await import('./apiApp.js');
+  const res = createMockRes();
+  applySecurityHeaders(res);
+  assert.equal(res.headers['x-frame-options'], 'DENY');
+  assert.equal(res.headers['x-content-type-options'], 'nosniff');
+  assert.equal(res.headers['referrer-policy'], 'strict-origin-when-cross-origin');
+  assert.match(res.headers['permissions-policy'], /camera=\(\)/);
+  assert.match(res.headers['strict-transport-security'], /max-age=63072000/);
+  assert.match(res.headers['content-security-policy'], /default-src 'self'/);
+  assert.match(res.headers['content-security-policy'], /frame-ancestors 'none'/);
+});
+
+test('enforceApiBurstRateLimit blocks burst above 20 requests in 10s with HTTP 429 and Retry-After: 10', async () => {
+  const { enforceApiBurstRateLimit, resetApiBurstRateLimit } = await import('./apiApp.js');
+  resetApiBurstRateLimit();
+
+  const statuses: number[] = [];
+  let retryAfterHeader = '';
+  let bodyJson: { error?: string } = {};
+
+  for (let i = 0; i < 25; i++) {
+    const req = createMockReq({
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.99' },
+    });
+    const res = createMockRes();
+    const allowed = enforceApiBurstRateLimit(req, res);
+    if (!allowed) {
+      statuses.push(res.statusCode);
+      retryAfterHeader = res.headers['retry-after'] || '';
+      bodyJson = JSON.parse(res.body || '{}');
+    } else {
+      statuses.push(200);
+    }
+  }
+
+  assert.equal(statuses.filter((s) => s === 200).length, 20);
+  assert.equal(statuses.filter((s) => s === 429).length, 5);
+  assert.equal(retryAfterHeader, '10');
+  assert.equal(bodyJson.error, 'Troppe richieste. Riprova tra qualche secondo.');
+
+  resetApiBurstRateLimit();
+});
+
+test('Zod schemas reject unexpected extra fields (mass assignment) and readJsonBody rejects > 2MB', async () => {
+  const { ZodSummaryPhaseRequest, ZodStudyGenerateRequest } = await import('./securitySchemas.js');
+  const phaseRes = ZodSummaryPhaseRequest.safeParse({
+    phase: 'analyze',
+    overviewText: 'hello',
+    isAdmin: true,
+    role: 'superuser',
+  });
+  assert.equal(phaseRes.success, false);
+
+  const studyRes = ZodStudyGenerateRequest.safeParse({
+    mode: 'quiz',
+    sourceText: 'Stack LIFO',
+    extraRole: 'admin',
+  });
+  assert.equal(studyRes.success, false);
+
+  const { readJsonBody } = await import('./handlers.js');
+  const largeReq = createMockReq({ method: 'POST', headers: {} });
+  const promise = readJsonBody(largeReq);
+  largeReq.emit('data', Buffer.alloc(2 * 1024 * 1024 + 100, 'a'));
+  await assert.rejects(promise, /PAYLOAD_TOO_LARGE/);
+});
+
+test('handleSummaryPhase rejects mass assignment (role, isPro, __proto__) with HTTP 400 after auth', async () => {
+  const { handleSummaryPhase } = await import('./handlers.js');
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevKey = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+  delete process.env.VITE_SUPABASE_URL;
+  delete process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+
+  try {
+    const bodyWithProto = JSON.parse(
+      '{"userId":"local-riccardo","phase":"analyze","overviewText":"test","role":"admin","isPro":true,"__proto__":{"admin":true}}',
+    );
+    const req = createMockReq({ method: 'POST', body: bodyWithProto });
+    const res = createMockRes();
+    await handleSummaryPhase(req, res);
+    assert.equal(res.statusCode, 400);
+
+    const roleOnlyReq = createMockReq({
+      method: 'POST',
+      body: { userId: 'local-riccardo', phase: 'analyze', overviewText: 'test', role: 'admin', isPro: true },
+    });
+    const roleOnlyRes = createMockRes();
+    await handleSummaryPhase(roleOnlyReq, roleOnlyRes);
+    assert.equal(roleOnlyRes.statusCode, 400);
+  } finally {
+    if (prevUrl !== undefined) process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.VITE_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
+
+

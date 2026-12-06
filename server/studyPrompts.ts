@@ -1,9 +1,16 @@
 import { Type } from '@google/genai';
 import type { FlashcardItem, QuizQuestion } from '../src/utils/summaryTypes.js';
-import { extractJsonObject } from './summaryPrompts.js';
+import { extractJsonObject, repairCorruptedLatexControls } from './summaryPrompts.js';
+
+const SYMBOL_STYLE_RULE =
+  'SIMBOLI ED ESPRESSIONI LOGICHE/MATEMATICHE:\n' +
+  '- Scrivi SEMPRE in modo esplicito ogni operatore tra gli operandi: non omettere mai un operatore per giustapposizione (es. scrivi sempre "$\\neg(\\neg A \\land \\neg B)$" oppure "¬(¬A ∧ ¬B)", MAI "¬(¬A ¬B)" o "(¬A) ¬(B)").\n' +
+  '- Usa LaTeX inline `$ ... $` per formule booleane, matematiche o complessità (es. `$A \\land B$`, `$A \\lor B$`, `$A \\oplus B$`, `$\\overline{A \\cdot B}$`, `$O(n \\log n)$`), ricordando di raddoppiare sempre i backslash nel JSON (`\\\\land`, `\\\\lor`, `\\\\neg`, `\\\\oplus`, `\\\\cdot`, `\\\\overline`).\n' +
+  '- Mantieni coerenza notazionale tra domanda, tutte le opzioni e la spiegazione.';
 
 export const QUIZ_SYSTEM = `Sei un docente universitario e instructional designer italiano (Metodo @Studia).
 Crea domande a risposta multipla ad alto valore concettuale (comprensione profonda, casi limite, analisi codice/formule, non banale memoria).
+${SYMBOL_STYLE_RULE}
 Rispondi ESCLUSIVAMENTE con JSON valido che rispetta esattamente lo schema richiesto.`;
 
 export const QUIZ_SCHEMA = {
@@ -42,6 +49,7 @@ export const QUIZ_SCHEMA = {
 
 export const FLASHCARDS_SYSTEM = `Sei un docente universitario italiano esperto di active recall e spaced repetition.
 Genera flashcard atomiche, precise e memorizzabili: ogni carta testa UN concetto chiave, una formula, una distinzione o un comportamento di codice.
+${SYMBOL_STYLE_RULE}
 Rispondi ESCLUSIVAMENTE con JSON valido secondo lo schema richiesto.`;
 
 export const FLASHCARDS_SCHEMA = {
@@ -67,7 +75,7 @@ export const FLASHCARDS_SCHEMA = {
 export const EXPLAIN_SHORT_SYSTEM = `Sei il tutor universitario di JarvisNotes (Metodo @Studia).
 Fornisci una spiegazione breve, chiara e rigorosa (massimo 180-240 parole) in italiano:
 - Apri con l'idea fondamentale in 1-2 frasi.
-- Se utile usa una formula LaTeX ($...$ o $$...$$) o un micro-esempio di codice.
+- Se utile usa formule LaTeX ($...$ o $$...$$) con tutti gli operatori sempre espliciti (es. $\\neg(\\neg A \\land \\neg B)$, mai omettere l'operatore) o un micro-esempio di codice.
 - Chiudi con 1 frase chiave da ricordare all'esame.
 Basati fedelmente sul contesto fornito senza inventare fatti esterni contraddittori.`;
 
@@ -118,6 +126,22 @@ export function buildExplainShortPrompt(params: {
   );
 }
 
+const BARE_LATEX_TOKEN_REGEX =
+  /\\(?:(?:overline|bar|sqrt)\{[^{}]+\}|frac\{[^{}]+\}\{[^{}]+\}|(?:land|lor|neg|oplus|cdot|rightarrow|leftrightarrow|Rightarrow|Leftrightarrow|forall|exists|neq|leq?|geq?|times|approx|equiv|subseteq?|in|notin|cup|cap|emptyset|infty|alpha|beta|gamma|delta|lambda|theta|sigma|sum|prod)\b)/g;
+
+export function normalizeStudyMathSymbols(text: string): string {
+  const repaired = repairCorruptedLatexControls(text).trim();
+  if (!repaired) return '';
+  // Split by code spans and existing $...$/$$...$$ math blocks so we only wrap bare LaTeX tokens outside them
+  const segments = repaired.split(/(```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      return seg.replace(BARE_LATEX_TOKEN_REGEX, (tok) => `$${tok}$`);
+    })
+    .join('');
+}
+
 export function normalizeQuizQuestions(rawText: string, fallbackRef?: string): QuizQuestion[] {
   const parsed = extractJsonObject(rawText);
   const rawList = Array.isArray(parsed.questions) ? parsed.questions : [];
@@ -125,16 +149,19 @@ export function normalizeQuizQuestions(rawText: string, fallbackRef?: string): Q
   for (let i = 0; i < rawList.length; i++) {
     const item = rawList[i] as Record<string, unknown> | null;
     if (!item || typeof item !== 'object') continue;
-    const question = typeof item.question === 'string' ? item.question.trim() : '';
+    const question =
+      typeof item.question === 'string' ? normalizeStudyMathSymbols(item.question) : '';
     const options = Array.isArray(item.options)
-      ? item.options.filter((o): o is string => typeof o === 'string' && o.trim().length > 0).map((o) => o.trim())
+      ? item.options
+          .filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+          .map((o) => normalizeStudyMathSymbols(o))
       : [];
     if (!question || options.length < 2) continue;
     const rawIdx = typeof item.correctIndex === 'number' ? Math.floor(item.correctIndex) : 0;
     const correctIndex = rawIdx >= 0 && rawIdx < options.length ? rawIdx : 0;
     const explanation =
       typeof item.explanation === 'string' && item.explanation.trim()
-        ? item.explanation.trim()
+        ? normalizeStudyMathSymbols(item.explanation)
         : 'Verifica questo passaggio nei concetti chiave della sezione.';
     const sourceRef =
       typeof item.sourceRef === 'string' && item.sourceRef.trim() ? item.sourceRef.trim() : fallbackRef;
@@ -157,10 +184,13 @@ export function normalizeFlashcards(rawText: string, fallbackRef?: string): Flas
   for (let i = 0; i < rawList.length; i++) {
     const item = rawList[i] as Record<string, unknown> | null;
     if (!item || typeof item !== 'object') continue;
-    const front = typeof item.front === 'string' ? item.front.trim() : '';
-    const back = typeof item.back === 'string' ? item.back.trim() : '';
+    const front = typeof item.front === 'string' ? normalizeStudyMathSymbols(item.front) : '';
+    const back = typeof item.back === 'string' ? normalizeStudyMathSymbols(item.back) : '';
     if (!front || !back) continue;
-    const hint = typeof item.hint === 'string' && item.hint.trim() ? item.hint.trim() : undefined;
+    const hint =
+      typeof item.hint === 'string' && item.hint.trim()
+        ? normalizeStudyMathSymbols(item.hint)
+        : undefined;
     const sourceRef =
       typeof item.sourceRef === 'string' && item.sourceRef.trim() ? item.sourceRef.trim() : fallbackRef;
     cards.push({
